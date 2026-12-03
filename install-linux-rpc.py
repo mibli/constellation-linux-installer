@@ -15,6 +15,7 @@ import selectors
 import shlex
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import threading
@@ -29,7 +30,7 @@ BACKUP_TEMPLATE_SAVES = False
 PURGE_TEMPLATE_SAVES = True
 BACKUP_CHARACTER_DATA = False
 PURGE_CHARACTER_DATA = False
-INSTALLER_VERSION = '10'
+INSTALLER_VERSION = '11'
 APP = '1716740'
 CLIENT = Path('Data/SFSE/Plugins/ConstellationClient.dll')
 # Release-independent dependency definition; Nexus identifiers are useful for
@@ -445,9 +446,96 @@ def release_version(archive, override):
     return versions.pop()
 
 
+# ---- Linux-only launcher compatibility ----
+
+def compatibility_payload(archive):
+    root = archive/'linux-compat'
+    dll = root/'ncrypt.dll'
+    patch = root/'ncrypt-p256-backport.patch'
+    manifest = root/'SHA256SUMS'
+    require(all(p.is_file() and not p.is_symlink() and p.resolve() == p
+                for p in (dll, patch, manifest)),
+            'Incomplete linux-compat bundle (DLL, patch, SHA256SUMS required); '
+            'use --skip-ncrypt only with independently verified native Proton support')
+    entries = {}
+    for line in manifest.read_text(encoding='ascii').splitlines():
+        m = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](ncrypt\.dll|ncrypt-p256-backport\.patch)', line)
+        require(m and m[2] not in entries, 'Invalid compatibility SHA256SUMS')
+        entries[m[2]] = m[1].upper()
+    require(set(entries) == {dll.name, patch.name}, 'Incomplete compatibility SHA256SUMS')
+    for f in (dll, patch):
+        require(sha(f) == entries[f.name], f'Compatibility checksum mismatch: {f}')
+    raw = dll.read_bytes()
+    require(len(raw) >= 64 and raw[:2] == b'MZ', 'Invalid NCrypt PE header')
+    offset = struct.unpack_from('<I', raw, 60)[0]
+    require(offset <= len(raw)-26 and raw[offset:offset+4] == b'PE\0\0'
+            and struct.unpack_from('<H', raw, offset+4)[0] == 0x8664
+            and struct.unpack_from('<H', raw, offset+22)[0] & 0x2000
+            and struct.unpack_from('<H', raw, offset+24)[0] == 0x20b,
+            'NCrypt must be a Windows x64 PE32+ DLL')
+    require(b'Wine builtin DLL' not in raw, 'NCrypt has a Wine builtin marker; use native relink')
+    LOG.debug('Bundled NCrypt SHA256: %s', entries[dll.name])
+    return dll
+
+
+def compatibility_plan(archive, game, pfx, launcher, update, skip):
+    dst = launcher.parent/'ncrypt.dll'
+    if launcher.parent.is_dir():
+        require(not any(p.name.casefold() == 'ncrypt.dll' and p.name != 'ncrypt.dll'
+                        for p in launcher.parent.iterdir()),
+                'Case-variant ncrypt.dll exists; resolve manually')
+    if skip:
+        require(not dst.exists() and not dst.is_symlink(),
+                'Existing application-local ncrypt.dll: remove or uninstall it before --skip-ncrypt')
+        LOG.info('  [SKIP] NCrypt backport; native Proton support must be verified independently.')
+        return []
+    dll = compatibility_payload(archive)
+    require(not dst.is_symlink() and dst.resolve() == dst, f'Unsafe NCrypt destination: {dst}')
+    if dst.exists():
+        require(dst.is_file() and dst.stat().st_nlink == 1, f'Unsafe/linked NCrypt destination: {dst}')
+        old = sha(dst)
+        if old == sha(dll):
+            LOG.info('  [OK] Application-local NCrypt already matches bundle.')
+            return []
+        entry = ownership(game, pfx)['files'].get(str(dst), {})
+        require(entry.get('kind') == 'launcher' and entry.get('sha256') == old,
+                'Different unowned or modified ncrypt.dll: inspect/remove it manually before installing')
+        require(update, 'Bundled NCrypt differs; use --update explicitly')
+    else:
+        old = None
+    LOG.info('  [PLAN] Application-local NCrypt backport (tested on Proton 11.0-3 x64)')
+    return [(dst, dll, None, old)]
+
+
+def powershell_check(pfx):
+    drive = pfx/'drive_c'
+    wrapper = drive/'windows/system32/WindowsPowerShell/v1.0/powershell.exe'
+    runtime = drive/'Program Files/PowerShell/7/pwsh.exe'
+    profile = runtime.parent/'profile.ps1'
+    reg = pfx/'user.reg'
+    registered = reg.is_file() and bool(re.search(
+        r'^"\*?powershell\.exe"="native"\s*$', reg.read_text(errors='replace'), re.M | re.I))
+    present = (wrapper.is_file() and b'Wine builtin DLL' not in wrapper.read_bytes()
+               and runtime.is_file() and profile.is_file() and registered)
+    LOG.info('  [%s] PowerShell self-update support (file/registry check only)', 'OK' if present else 'WARN')
+    if not present:
+        LOG.info('       Install manually for automatic launcher updates:')
+        LOG.info('       protontricks %s --unattended powershell', APP)
+        LOG.info('       Use the same Steam library/prefix selected by this installer.')
+    return present
+
+
+def launch_options(launcher, skip):
+    code = ('args=("$@"); for i in "${!args[@]}"; do if [[ "${args[$i]}" == *Starfield.exe ]]; then '
+            'args[$i]='+shlex.quote(str(launcher))+'; exec "${args[@]}"; fi; done; '
+            'echo "Starfield executable not found in Steam command" >&2; exit 1')
+    override = '' if skip else 'WINEDLLOVERRIDES="ncrypt=n" '
+    return override+'env -u DOTNET_ROOT -u DOTNET_BUNDLE_EXTRACT_BASE_DIR bash -c '+shlex.quote(code)+' -- %command%'
+
+
 # ---- Local launcher, saves and ownership manifest ----
 
-def common_plan(archive, game, pfx, files, update):
+def common_plan(archive, game, pfx, files, update, skip_ncrypt=False):
     user = pfx/'drive_c/users/steamuser'
     local = user/'AppData/Local'
     config = local/'Constellation'
@@ -463,11 +551,13 @@ def common_plan(archive, game, pfx, files, update):
     for f in sorted((archive/'launcher').iterdir()):
         if not f.is_file():
             continue
+        require(f.name.casefold() != 'ncrypt.dll', 'Put NCrypt in linux-compat, not launcher/')
         dst = launcher.parent/f.name
         if dst.exists() and sha(dst) == sha(f):
             continue
         require(not dst.exists() or update, f'Launcher differs: {dst}; use --update explicitly')
         plan.append((dst, f, None, sha(dst) if dst.exists() else None))
+    plan.extend(compatibility_plan(archive, game, pfx, launcher, update, skip_ncrypt))
     for f in shipped:
         dst = saves/f.name
         if not dst.exists():
@@ -519,6 +609,12 @@ def apply_common(plan, pfx, game, manual=False):
     # are tracked individually. No cross-operation transaction is promised.
     data = ownership(game, pfx)
     for dst, source, content, expected in plan:
+        compat_digest = None
+        if source and source.name == 'ncrypt.dll' and source.parent.name == 'linux-compat':
+            require(compatibility_payload(source.parent.parent) == source, 'Compatibility source changed')
+            compat_digest = sha(source)
+            require(dst.resolve() == dst and (not dst.exists() or dst.stat().st_nlink == 1),
+                    f'Unsafe NCrypt destination: {dst}')
         dst.parent.mkdir(parents=True, exist_ok=True)
         require(not dst.is_symlink(), f'Refusing symlink: {dst}')
         require((sha(dst) if dst.exists() else None) == expected, f'File changed since planning: {dst}')
@@ -533,6 +629,7 @@ def apply_common(plan, pfx, game, manual=False):
                 tmp.flush()
                 os.fsync(tmp.fileno())
                 digest = sha(temp)
+                require(compat_digest is None or digest == compat_digest, "NCrypt source changed during copy")
                 if expected is None:
                     with dst.open('xb') as f, temp.open('rb') as inp:
                         shutil.copyfileobj(inp, f)
@@ -736,6 +833,11 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
             dst = local/'Programs/Constellation'/source.name
             if source.is_file() and not source.is_symlink() and dst.is_file() and not dst.is_symlink() and sha(dst) == sha(source):
                 data['files'].setdefault(str(dst), {'sha256':sha(dst), 'kind':'launcher'})
+        if (archive/'linux-compat/ncrypt.dll').exists():
+            source = compatibility_payload(archive)
+            dst = local/'Programs/Constellation/ncrypt.dll'
+            if dst.is_file() and not dst.is_symlink() and dst.stat().st_nlink == 1 and sha(dst) == sha(source):
+                data['files'].setdefault(str(dst), {'sha256':sha(dst), 'kind':'launcher'})
         # Legacy receipt must match the package exactly, not merely exist.
         dst = local/'Constellation/install-receipt.json'
         if dst.is_file() and not dst.is_symlink():
@@ -749,7 +851,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
         dst = Path(raw)
         kind = entry['kind']
         allowed = (kind == 'client' and dst.is_relative_to(game/'Data') and not manager or kind == 'launcher' and dst.parent == local/'Programs/Constellation' or kind == 'receipt' and dst == local/'Constellation/install-receipt.json')
-        if not allowed or dst.resolve() != dst or not dst.is_file() or sha(dst) != entry['sha256'] or (kind == 'client' and dst.stat().st_nlink != 1):
+        if not allowed or dst.resolve() != dst or not dst.is_file() or sha(dst) != entry['sha256'] or ((kind == 'client' or dst.name.casefold() == 'ncrypt.dll') and dst.stat().st_nlink != 1):
             LOG.debug('KEEP (missing, modified, linked or manager-owned): %s', dst)
             continue
         planned.append((dst, entry))
@@ -804,7 +906,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
             LOG.info('Installed launcher, client and installation receipt are preserved.')
     LOG.info('Dependencies, unrelated saves and other Amethyst mods are preserved.')
     if a.uninstall:
-        LOG.info('Remove Steam launch options manually.')
+        LOG.info('Remove Steam launch options manually. Shared PowerShell installation is retained.')
         if managed_plan:
             name, path, enabled, plugin, active, _ = managed_plan
             LOG.info('\nAmethyst — profile: %s', a.profile)
@@ -851,7 +953,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     closed_processes()
     with direct_manager_guard(staging_roots):
         for dst, entry in planned:
-            require(dst.resolve() == dst and dst.is_file() and sha(dst) == entry['sha256'] and (entry['kind'] != 'client' or dst.stat().st_nlink == 1), f'File changed: {dst}')
+            require(dst.resolve() == dst and dst.is_file() and sha(dst) == entry['sha256'] and ((entry['kind'] != 'client' and dst.name.casefold() != 'ncrypt.dll') or dst.stat().st_nlink == 1), f'File changed: {dst}')
             dst.unlink()
             data['files'].pop(str(dst))
             atomic_json(ownership_path(pfx), data)
@@ -1010,7 +1112,6 @@ def standalone(a, archive, game, pfx, files, version):
     require(not manager_mods, 'Constellation is still managed by Amethyst: '+', '.join(sorted(manager_mods))+'; remove it from the GUI first or use --amethyst')
     if staging_roots:
         LOG.warning('Amethyst is configured for Starfield, but no staged Constellation client was found. Manual installation is possible; later Amethyst deployments or restores may move these files. Amethyst integration is recommended for regular use.')
-    import struct
     raw = (game/'Starfield.exe').read_bytes()
     versions = set()
     for m in re.finditer(rb'\xbd\x04\xef\xfe\x00\x00\x01\x00', raw):
@@ -1019,7 +1120,7 @@ def standalone(a, archive, game, pfx, files, version):
             versions.add(f'{ms>>16}.{ms&65535}.{ls>>16}')
     require(version in versions, f'Game version mismatch: {versions}; expected {version}')
     dependency_check(game, pfx, version)
-    launcher, plan = common_plan(archive, game, pfx, files, a.update)
+    launcher, plan = common_plan(archive, game, pfx, files, a.update, a.skip_ncrypt)
     client = []
     expected_paths = {str(game/rel) for _, rel, _ in files}
     old = ownership(game, pfx)['files']
@@ -1058,8 +1159,7 @@ def standalone(a, archive, game, pfx, files, version):
             backup_files(a, game, pfx, backup)
         apply_common(plan, pfx, game, manual=True)
     LOG.info('Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.')
-    code = 'args=("$@"); for i in "${!args[@]}"; do if [[ "${args[$i]}" == *Starfield.exe ]]; then args[$i]='+shlex.quote(str(launcher))+'; exec "${args[@]}"; fi; done; exit 1'
-    LOG.info('Steam launch options:\n'+'env -u DOTNET_ROOT -u DOTNET_BUNDLE_EXTRACT_BASE_DIR bash -c '+shlex.quote(code)+' -- %command%')
+    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.skip_ncrypt))
     return 0
 
 
@@ -1133,6 +1233,7 @@ def dependency_check(game, pfx, version, mods=None):
     if vc:
         LOG.info('       Missing: %s', ', '.join(vc))
     require(not (game/'Data/SFSE/Plugins/ConstellationPlugin.dll').exists(), 'Legacy client present; remove or disable first')
+    powershell_check(pfx)
     require(not missing, 'Missing prerequisites: '+', '.join(missing))
 
 
@@ -1153,12 +1254,13 @@ def amethyst_main():
     p.add_argument('--steam-root', type=Path)
     p.add_argument('--game', type=Path)
     p.add_argument('--prefix', type=Path)
-    p.add_argument('--archive', type=Path, default=Path(__file__).resolve().parent)
+    p.add_argument('--archive', type=Path, default=Path(__file__).absolute().parent)
     p.add_argument('--game-version', help='Override required Starfield version if release cannot be detected')
     p.add_argument('--profile', default='default')
     p.add_argument('--mod-name', help='Explicit existing mod name or name for a new mod')
     p.add_argument('--amethyst-config', type=Path, help='Amethyst config root, containing games/Starfield/paths.json')
     p.add_argument('--amethyst-cli', default='amethyst-mod-manager-cli', help='CLI command, shell-style quoted arguments permitted')
+    p.add_argument('--skip-ncrypt', action='store_true', help='Do not install NCrypt backport; only for independently verified Proton support')
     p.add_argument('--update', action='store_true', help='Permit replacement of the selected existing mod and launcher/receipt')
     p.add_argument('--allow-shared-update', action='store_true', help='Permit replacement of a mod also referenced by another profile')
     p.add_argument('--wizard', action='store_true', help='Interactive action selection if no action is supplied')
@@ -1238,7 +1340,7 @@ def amethyst_main():
     closed_processes()
     probe_lock(staging)
     dependencies = [rel for _, rel in dependency_paths(version)]
-    launcher, plan = common_plan(archive, game, pfx, files, a.update)
+    launcher, plan = common_plan(archive, game, pfx, files, a.update, a.skip_ncrypt)
     command = shlex.split(a.amethyst_cli)
     require(bool(command), 'Empty CLI command')
     with RPC(command, job_timeout=a.job_timeout) as rpc:
@@ -1358,13 +1460,12 @@ def amethyst_main():
             require((game/rel).is_file(), f'Dependency missing after target deployment: {rel}; enable in target profile and redeploy')
         require(not (game/'Data/SFSE/Plugins/ConstellationPlugin.dll').exists(), 'Legacy client appeared after deployment')
         # Recheck common files after RPC operations. No cross-system transaction is claimed.
-        launcher, plan = common_plan(archive, game, pfx, files, a.update)
+        launcher, plan = common_plan(archive, game, pfx, files, a.update, a.skip_ncrypt)
         closed_processes()
         probe_lock(staging)
         apply_common(plan, pfx, game)
         LOG.info('Installation completed. Amethyst owns client deployment; use it for updates/removal.')
-    code = 'args=("$@"); for i in "${!args[@]}"; do if [[ "${args[$i]}" == *Starfield.exe ]]; then args[$i]='+shlex.quote(str(launcher))+'; exec "${args[@]}"; fi; done; echo "Starfield executable not found in Steam command" >&2; exit 1'
-    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n'+'env -u DOTNET_ROOT -u DOTNET_BUNDLE_EXTRACT_BASE_DIR bash -c '+shlex.quote(code)+' -- %command%')
+    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.skip_ncrypt))
     LOG.info('Remove launch options before single-player. Do not use launcher update/uninstall on Amethyst-owned files.')
     return 0
 
