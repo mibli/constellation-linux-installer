@@ -1,0 +1,113 @@
+diff --git a/dlls/ncrypt/main.c b/dlls/ncrypt/main.c
+index 3511f8f2d3f..74a40518a9d 100644
+--- a/dlls/ncrypt/main.c
++++ b/dlls/ncrypt/main.c
+@@ -32,6 +32,10 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ncrypt);
+ 
++#ifndef NCRYPTBUFFER_ECC_CURVE_NAME
++#define NCRYPTBUFFER_ECC_CURVE_NAME 60
++#endif
++
+ static SECURITY_STATUS map_ntstatus(NTSTATUS status)
+ {
+     switch (status)
+@@ -379,10 +383,41 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
+         FIXME("Key blob decryption not implemented\n");
+         return NTE_NOT_SUPPORTED;
+     }
++    if (!data || datasize < sizeof(*header) || !type || !handle)
++        return NTE_INVALID_PARAMETER;
++
+     if (params)
+     {
+-        FIXME("Parameter information not implemented\n");
+-        return NTE_NOT_SUPPORTED;
++        const NCryptBuffer *buffer;
++
++        if (header->Magic != BCRYPT_ECDSA_PUBLIC_P256_MAGIC ||
++            lstrcmpW(type, BCRYPT_ECCPUBLIC_BLOB))
++        {
++            FIXME("Parameter information not implemented\n");
++            return NTE_NOT_SUPPORTED;
++        }
++
++        if (params->ulVersion != BCRYPTBUFFER_VERSION)
++            return NTE_INVALID_PARAMETER;
++
++        if (params->cBuffers)
++        {
++            if (params->cBuffers != 1 || !params->pBuffers)
++                return NTE_NOT_SUPPORTED;
++
++            buffer = params->pBuffers;
++            if (buffer->BufferType != NCRYPTBUFFER_ECC_CURVE_NAME)
++                return NTE_NOT_SUPPORTED;
++
++            if (!buffer->pvBuffer || buffer->cbBuffer != sizeof(L"nistP256") ||
++                memcmp(buffer->pvBuffer, L"nistP256", sizeof(L"nistP256")))
++            {
++                WARN("Unsupported or mismatched ECC curve\n");
++                return NTE_INVALID_PARAMETER;
++            }
++
++            TRACE("CONSTELLATION: validated P-256 curve parameter\n");
++        }
+     }
+     if (flags == NCRYPT_SILENT_FLAG)
+     {
+@@ -421,6 +456,53 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
+         set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&rsablob->BitLength, sizeof(rsablob->BitLength));
+         break;
+     }
++    case BCRYPT_ECDSA_PUBLIC_P256_MAGIC:
++    {
++        BCRYPT_ECCKEY_BLOB ecc;
++        BCRYPT_KEY_HANDLE bcrypt_key = NULL;
++        NTSTATUS status;
++        DWORD bitlen = 256, siglen = 64, zero = 0, usage = NCRYPT_ALLOW_ALL_USAGES;
++
++        if (!provider || ((struct object *)provider)->type != STORAGE_PROVIDER)
++            return NTE_INVALID_HANDLE;
++        if (lstrcmpW(type, BCRYPT_ECCPUBLIC_BLOB) || datasize != sizeof(ecc) + 64)
++            return NTE_INVALID_PARAMETER;
++
++        memcpy(&ecc, data, sizeof(ecc));
++        if (ecc.cbKey != 32) return NTE_INVALID_PARAMETER;
++
++        status = BCryptImportKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, NULL,
++                                     BCRYPT_ECCPUBLIC_BLOB, &bcrypt_key, data, datasize, 0);
++        if (status != STATUS_SUCCESS) return map_ntstatus(status);
++
++        if (!(object = allocate_object(KEY)))
++        {
++            BCryptDestroyKey(bcrypt_key);
++            return NTE_NO_MEMORY;
++        }
++
++        object->key.algid = ECDSA;
++        object->key.bcrypt_key = bcrypt_key;
++
++        if (set_object_property(object, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)BCRYPT_ECDSA_P256_ALGORITHM,
++                                sizeof(BCRYPT_ECDSA_P256_ALGORITHM)) ||
++            set_object_property(object, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)L"ECDSA", sizeof(L"ECDSA")) ||
++            set_object_property(object, BCRYPT_ECC_CURVE_NAME, (BYTE *)L"nistP256", sizeof(L"nistP256")) ||
++            set_object_property(object, BCRYPT_SIGNATURE_LENGTH, (BYTE *)&siglen, sizeof(siglen)) ||
++            set_object_property(object, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen)) ||
++            set_object_property(object, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen)) ||
++            set_object_property(object, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&zero, sizeof(zero)) ||
++            set_object_property(object, NCRYPT_KEY_USAGE_PROPERTY, (BYTE *)&usage, sizeof(usage)) ||
++            set_object_property(object, NCRYPT_KEY_TYPE_PROPERTY, (BYTE *)&zero, sizeof(zero)) ||
++            set_object_property(object, NCRYPT_PROVIDER_HANDLE_PROPERTY, (BYTE *)&provider, sizeof(provider)))
++        {
++            NCryptFreeObject((NCRYPT_HANDLE)object);
++            return NTE_NO_MEMORY;
++        }
++
++        TRACE("CONSTELLATION: ECDSA P-256 public key imported\n");
++        break;
++    }
+     default:
+         FIXME("Unhandled key magic %#lx\n", header->Magic);
+         return NTE_INVALID_PARAMETER;
