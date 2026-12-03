@@ -30,7 +30,7 @@ BACKUP_TEMPLATE_SAVES = False
 PURGE_TEMPLATE_SAVES = True
 BACKUP_CHARACTER_DATA = False
 PURGE_CHARACTER_DATA = False
-INSTALLER_VERSION = '11'
+INSTALLER_VERSION = '12'
 APP = '1716740'
 CLIENT = Path('Data/SFSE/Plugins/ConstellationClient.dll')
 # Release-independent dependency definition; Nexus identifiers are useful for
@@ -449,7 +449,7 @@ def release_version(archive, override):
 # ---- Linux-only launcher compatibility ----
 
 def compatibility_payload(archive):
-    root = archive/'linux-compat'
+    root = (archive/'linux-compat').resolve()
     dll = root/'ncrypt.dll'
     patch = root/'ncrypt-p256-backport.patch'
     manifest = root/'SHA256SUMS'
@@ -475,7 +475,8 @@ def compatibility_payload(archive):
             'NCrypt must be a Windows x64 PE32+ DLL')
     require(b'Wine builtin DLL' not in raw, 'NCrypt has a Wine builtin marker; use native relink')
     LOG.debug('Bundled NCrypt SHA256: %s', entries[dll.name])
-    return dll
+    # Keep the archive-relative spelling so apply_common can revalidate the bundle.
+    return archive/'linux-compat/ncrypt.dll'
 
 
 def compatibility_plan(archive, game, pfx, launcher, update, skip):
@@ -821,47 +822,96 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     local = pfx/'drive_c/users/steamuser/AppData/Local'
     staging_roots, manager_mods = manager_inventory(game, a.amethyst_config)
     manager = bool(manager_mods or managed_plan)
-    # Legacy adoption is explicitly requested, archive-based, and never applies
-    # to client files when Amethyst is configured or a hardlink is detected.
-    if a.adopt_existing and a.uninstall:
-        archive = a.archive.expanduser().resolve()
-        for source, rel, digest in payload(archive):
-            dst = game/rel
-            if not staging_roots and dst.is_file() and not dst.is_symlink() and dst.stat().st_nlink == 1 and sha(dst) == digest:
-                data['files'].setdefault(str(dst), {'sha256':digest, 'kind':'client'})
-        for source in (archive/'launcher').iterdir():
-            dst = local/'Programs/Constellation'/source.name
-            if source.is_file() and not source.is_symlink() and dst.is_file() and not dst.is_symlink() and sha(dst) == sha(source):
-                data['files'].setdefault(str(dst), {'sha256':sha(dst), 'kind':'launcher'})
-        if (archive/'linux-compat/ncrypt.dll').exists():
-            source = compatibility_payload(archive)
-            dst = local/'Programs/Constellation/ncrypt.dll'
-            if dst.is_file() and not dst.is_symlink() and dst.stat().st_nlink == 1 and sha(dst) == sha(source):
-                data['files'].setdefault(str(dst), {'sha256':sha(dst), 'kind':'launcher'})
-        # Legacy receipt must match the package exactly, not merely exist.
-        dst = local/'Constellation/install-receipt.json'
-        if dst.is_file() and not dst.is_symlink():
-            old = json.loads(dst.read_text(encoding='utf-8-sig'))
-            expected = {str(r).replace('/', '\\').casefold():h for _, r, h in payload(archive)}
-            actual = {str(x['Path']).replace('/', '\\').casefold():x['Sha256'].upper() for x in old.get('Files', [])}
-            if actual == expected:
-                data['files'].setdefault(str(dst), {'sha256':sha(dst), 'kind':'receipt'})
-    planned = []
-    for raw, entry in (data['files'].items() if a.uninstall else []):
-        dst = Path(raw)
-        kind = entry['kind']
-        allowed = (kind == 'client' and dst.is_relative_to(game/'Data') and not manager or kind == 'launcher' and dst.parent == local/'Programs/Constellation' or kind == 'receipt' and dst == local/'Constellation/install-receipt.json')
-        if not allowed or dst.resolve() != dst or not dst.is_file() or sha(dst) != entry['sha256'] or ((kind == 'client' or dst.name.casefold() == 'ncrypt.dll') and dst.stat().st_nlink != 1):
-            LOG.debug('KEEP (missing, modified, linked or manager-owned): %s', dst)
-            continue
-        planned.append((dst, entry))
     config = local/'Constellation'
     session = pfx/'drive_c/users/steamuser/Documents/My Games/Starfield/Constellation'
     launcher = local/'Programs/Constellation/Constellation Launcher.exe'
-    if a.uninstall and not ownership_path(pfx).exists():
-        LOG.debug('No ownership manifest found.')
-    if a.uninstall and launcher.exists() and not a.adopt_existing and not any(launcher == dst for dst, _ in planned):
-        LOG.info('An untracked launcher exists. Use --adopt-existing to include matching files.')
+    # These three exact paths belong to the launcher lifecycle, not to an
+    # immutable release. Never recurse or accept arbitrary executable names.
+    mutable_launcher = {launcher, launcher.with_name(launcher.name+'.new'),
+                        launcher.with_name(launcher.name+'.bak-update')}
+    def safe_file(path):
+        return (not path.is_symlink() and path.resolve() == path
+                and path.is_file() and path.stat().st_nlink == 1)
+
+    # Adoption is optional. Only consult package files if an eligible local
+    # candidate actually needs evidence; missing/bad evidence never blocks
+    # removal of already-owned files or the independently identified RPC mod.
+    if a.adopt_existing and a.uninstall:
+        archive = a.archive.expanduser().resolve()
+        entries = data['files']
+        def untracked(path):
+            return str(path) not in entries and safe_file(path)
+        receipt = config/'install-receipt.json'
+        if not staging_roots or untracked(receipt):
+            try:
+                package_files = payload(archive)
+            except (OSError, ValueError) as exc:
+                LOG.warning('Archive client evidence unavailable; skipping archive-based client/receipt adoption: %s', exc)
+            else:
+                if not staging_roots:
+                    for source, rel, digest in package_files:
+                        dst = game/rel
+                        if untracked(dst) and sha(dst) == digest:
+                            entries[str(dst)] = {'sha256':digest, 'kind':'client'}
+                if untracked(receipt):
+                    try:
+                        old = json.loads(receipt.read_text(encoding='utf-8-sig'))
+                        expected = {str(r).replace('/', '\\').casefold():h for _, r, h in package_files}
+                        actual = {str(x['Path']).replace('/', '\\').casefold():x['Sha256'].upper() for x in old.get('Files', [])}
+                        if actual == expected:
+                            entries[str(receipt)] = {'sha256':sha(receipt), 'kind':'receipt'}
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                        LOG.warning('Cannot verify legacy receipt; preserving it: %s', exc)
+        # Only exact matches for auxiliary launcher files, never unknown files.
+        if launcher.parent.is_dir():
+            for dst in sorted(launcher.parent.iterdir()):
+                if dst in mutable_launcher or dst.name.casefold() == 'ncrypt.dll' or not untracked(dst):
+                    continue
+                source = archive/'launcher'/dst.name
+                try:
+                    if source.is_file() and not source.is_symlink() and sha(dst) == sha(source):
+                        entries[str(dst)] = {'sha256':sha(dst), 'kind':'launcher'}
+                except OSError as exc:
+                    LOG.warning('Cannot verify legacy launcher file; preserving %s: %s', dst, exc)
+        dst = launcher.parent/'ncrypt.dll'
+        if untracked(dst):
+            try:
+                source = compatibility_payload(archive)
+            except (OSError, ValueError) as exc:
+                LOG.warning('NCrypt bundle unavailable or invalid; preserving untracked DLL: %s', exc)
+            else:
+                if sha(dst) == sha(source):
+                    entries[str(dst)] = {'sha256':sha(dst), 'kind':'launcher'}
+                else:
+                    LOG.warning('Untracked NCrypt differs from bundle; preserving: %s', dst)
+    planned = []
+    if a.uninstall:
+        # Explicit uninstall authorizes the canonical launcher and its known
+        # self-update artifacts, even if untracked or changed since install.
+        # Snapshot current hashes and revalidate before deletion.
+        for dst in sorted(mutable_launcher):
+            if safe_file(dst):
+                planned.append((dst, {'sha256':sha(dst), 'kind':'launcher'}))
+                LOG.debug('Selected launcher lifecycle file: %s', dst)
+            elif dst.exists() or dst.is_symlink():
+                LOG.warning('KEEP unsafe/linked launcher lifecycle file: %s', dst)
+        for raw, entry in data['files'].items():
+            dst = Path(raw)
+            if dst in mutable_launcher:
+                continue
+            kind = entry['kind']
+            allowed = (kind == 'client' and dst.is_relative_to(game/'Data') and not manager
+                       or kind == 'launcher' and dst.parent == launcher.parent
+                       or kind == 'receipt' and dst == config/'install-receipt.json')
+            if not allowed or not safe_file(dst) or sha(dst) != entry['sha256']:
+                LOG.debug('KEEP (missing, modified, linked or manager-owned): %s', dst)
+                continue
+            planned.append((dst, entry))
+        dll = launcher.parent/'ncrypt.dll'
+        if (dll.exists() or dll.is_symlink()) and not any(dll == dst for dst, _ in planned):
+            LOG.info('Preserving unverified/modified NCrypt DLL: %s', dll)
+        if not ownership_path(pfx).exists():
+            LOG.debug('No ownership manifest found.')
     extra = []
     def add_extra(path):
         require(path.resolve() == path and not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1, f'Unsafe purge target: {path}')
@@ -881,16 +931,25 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
                     if path.is_file():
                         add_extra(path)
         if PURGE_TEMPLATE_SAVES:
-            for source in sorted((a.archive.expanduser().resolve()/'saves').glob('*.sfs')):
+            templates = a.archive.expanduser().resolve()/'saves'
+            if not templates.is_dir():
+                LOG.warning('Archive save templates unavailable; preserving installed saves.')
+            for source in sorted(templates.glob('*.sfs')):
                 dst = session.parent/'Saves'/source.name
-                if dst.is_file() and not dst.is_symlink() and sha(dst) == sha(source):
+                try:
+                    matches = safe_file(source) and safe_file(dst) and sha(dst) == sha(source)
+                except OSError as exc:
+                    LOG.warning('Cannot verify template save; preserving %s: %s', dst, exc)
+                    continue
+                if matches:
                     add_extra(dst)
                 elif dst.exists():
-                    LOG.debug('KEEP modified template save: %s', dst)
+                    LOG.debug('KEEP modified or unsafe template save: %s', dst)
     selected = [dst for dst, _ in planned]+[dst for dst, _ in extra]
     LOG.info('\nPlanned changes — no installation files have been modified.')
     LOG.info('* selected for removal')
-    preview_group('Installed Constellation files', [dst for dst, _ in planned])
+    preview_group('Launcher and self-update artifacts', [dst for dst, _ in planned if dst in mutable_launcher])
+    preview_group('Other installed Constellation files', [dst for dst, _ in planned if dst not in mutable_launcher])
     preview_group('Constellation data', [dst for dst, _ in extra])
     retained = []
     for candidate in (launcher, config/'install-receipt.json', config/'launcher-settings.json', config/'characters.json', config/'cst-launch.txt', config/'stubs', session):
@@ -953,10 +1012,10 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     closed_processes()
     with direct_manager_guard(staging_roots):
         for dst, entry in planned:
-            require(dst.resolve() == dst and dst.is_file() and sha(dst) == entry['sha256'] and ((entry['kind'] != 'client' and dst.name.casefold() != 'ncrypt.dll') or dst.stat().st_nlink == 1), f'File changed: {dst}')
+            require(safe_file(dst) and sha(dst) == entry['sha256'], f'File changed: {dst}')
             dst.unlink()
-            data['files'].pop(str(dst))
-            atomic_json(ownership_path(pfx), data)
+            if data['files'].pop(str(dst), None) is not None:
+                atomic_json(ownership_path(pfx), data)
             LOG.debug('Removed: %s', dst)
         for dst, digest in extra:
             require(dst.resolve() == dst and dst.is_file() and dst.stat().st_nlink == 1 and sha(dst) == digest, f'File changed: {dst}')
@@ -1249,7 +1308,7 @@ def amethyst_main():
     group.add_argument('--uninstall', action='store_true')
     p.add_argument('--manual-client', action='store_true', help='Standalone client installation; no Amethyst-owned Constellation files')
     p.add_argument('--dry-run', action='store_true', help='Preview uninstall or purge without removing files')
-    p.add_argument('--adopt-existing', action='store_true', help='Uninstall: include exact archive matches from earlier manual installs')
+    p.add_argument('--adopt-existing', action='store_true', help='Uninstall: additionally include untracked files verified against available archive files')
     p.add_argument('--log', type=Path, help='Write diagnostics to this path instead of the default log directory')
     p.add_argument('--steam-root', type=Path)
     p.add_argument('--game', type=Path)
@@ -1286,7 +1345,7 @@ def amethyst_main():
             a.purge = choice == '4'
             if a.uninstall or a.purge:
                 if a.uninstall and not a.adopt_existing:
-                    print('Previously installed files may not be recorded by this installer. Only matching untracked files are eligible. Managed mods are removed separately through Amethyst.')
+                    print('The launcher and its known self-update artifacts are included automatically. Other untracked files require exact archive matches. Managed mods are removed separately through Amethyst.')
                     a.adopt_existing = input('Include previously installed, untracked Constellation files? [y/N] ').strip().lower() in ('y', 'yes')
             else:
                 if not (a.amethyst or a.manual_client):
