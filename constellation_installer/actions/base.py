@@ -5,6 +5,7 @@ not mutate installation state during prerequisite checks.
 """
 
 from abc import ABC, abstractmethod
+from contextlib import ExitStack
 import logging
 
 from ..exceptions import InstallerError
@@ -26,6 +27,8 @@ class ActionNotRequired(InstallerError):
 
 class Action(ABC):
     """An inspectable operation with a separate, non-mutating check phase."""
+
+    needs = ()
 
     @property
     @abstractmethod
@@ -52,23 +55,41 @@ def plan_execute(plan, context, confirm_action=None):
     propagate; never automatically retry an execution that may have mutated
     state. Previously completed actions are not rolled back.
     """
-    for action in plan:
-        try:
-            try:
-                action.check(context)
-            except ConfirmationRequired as exc:
-                if confirm_action is None or not confirm_action(action, exc):
-                    LOG.info(
-                        "Action declined: %s\n"
-                        "Remaining actions will not be executed.",
-                        action.description)
-                    return False
-                action.check(context, confirmed=True)
-        except ActionNotRequired as exc:
-            LOG.debug('Skipping %s: %s', action.description, exc)
-            continue
+    with ExitStack() as resources:
+        held = ()
+        for action in plan:
+            required = tuple(action.needs)
+            if required != held:
+                resources.close()
+                held = ()
+                for resource in required:
+                    context.before_acquire(resource)
+                    resources.enter_context(context.resource(resource))
+                held = required
 
-        LOG.info('%s', action.description)
-        action.execute(context)
+            try:
+                try:
+                    action.check(context)
+                except ConfirmationRequired as exc:
+                    # Do not keep filesystem locks across an interactive prompt.
+                    resources.close()
+                    held = ()
+                    if confirm_action is None or not confirm_action(action, exc):
+                        LOG.info(
+                            "Action declined: %s\n"
+                            "Remaining actions will not be executed.",
+                            action.description)
+                        return False
+                    for resource in required:
+                        context.before_acquire(resource)
+                        resources.enter_context(context.resource(resource))
+                    held = required
+                    action.check(context, confirmed=True)
+            except ActionNotRequired as exc:
+                LOG.debug('Skipping %s: %s', action.description, exc)
+                continue
+
+            LOG.info('%s', action.description)
+            action.execute(context)
 
     return True
