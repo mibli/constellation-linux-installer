@@ -10,8 +10,7 @@ from typing import Optional, Tuple
 from . import backup as backup_module
 from . import compatibility, steam
 from .actions import (
-    ActionPlan, AlternativeAction, BackupFiles, ExecutionContext, PrintManualLaunchOptions,
-    SetSteamLaunchOptions, WriteFile, ownership, plan_execute
+    ActionPlan, BackupFiles, ExecutionContext, WriteFile, ownership, plan_execute
 )
 from .exceptions import SteamConfigurationRequired
 from .payload import CLIENT
@@ -37,11 +36,20 @@ def launch_options(launcher, with_ncrypt=False):
     return override+'env -u DOTNET_ROOT -u DOTNET_BUNDLE_EXTRACT_BASE_DIR bash -c '+shlex.quote(code)+' -- %command%'
 
 
-def steam_options_plan(a, launcher):
-    if not a.install or a.manual_steam:
+@dataclass(frozen=True)
+class SteamEnvironment:
+    path: Path
+    snapshot: tuple
+    previous: Optional[str]
+    updated: bytes
+    options: str
+
+
+def inspect_steam(a, launcher):
+    if a.manual_steam:
         return None
     if steam.steam_running():
-        LOG.info('\nSteam is running. Launch options will need to be set manually.\n')
+        LOG.info('Steam is running. Launch options will need to be set manually.')
         return None
     try:
         path = steam.steam_config_path(a.steam_root)
@@ -54,16 +62,16 @@ def steam_options_plan(a, launcher):
     except (OSError, ValueError, RecursionError) as exc:
         LOG.warning('Automatic Steam configuration unavailable: %s', exc)
         return None
-    return SetSteamLaunchOptions(path, snapshot, old, new, options)
+    return SteamEnvironment(path, snapshot, old, new, options)
 
 
-def steam_configuration_action(a, launcher, automatic):
-    options = launch_options(launcher, a.with_ncrypt)
-    manual = PrintManualLaunchOptions(options)
-    if automatic is None:
-        return manual
-    require(automatic.options == options, 'Launch options changed after the preview')
-    return AlternativeAction((automatic,), (manual,))
+def backup_paths(paths):
+    """Filter known affected files according to the shared backup policy."""
+    return tuple(sorted({
+        path for path in paths
+        if (path.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
+        and (path.name != 'characters.json' or BACKUP_CHARACTER_DATA)
+    }))
 
 
 @dataclass(frozen=True)
