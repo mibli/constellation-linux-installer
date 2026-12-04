@@ -146,7 +146,7 @@ class ManagedRemoval:
         active = bool(game.get('deploy_active'))
         deployed = game.get('last_deployed_profile')
         require(not active or deployed == target,
-                'Another profile is deployed; restore it or select the correct --profile before removal')
+                'Another profile is deployed; restore it or select the deployed profile in Amethyst before removal')
         # Inventory resolution is intentionally allowed to fail on a busy filegraph.
         plugins = self.rpc.list_plugins(self.scope)
         LOG.debug('Plugin inventory for removal: %s',
