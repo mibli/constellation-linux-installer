@@ -51,7 +51,21 @@ class Action(ABC):
 
 @dataclass(frozen=True)
 class ActionPlan:
-    """An ordered, inspectable snapshot of intended operations."""
+    """An ordered, inspectable snapshot of intended operations.
+
+    Plans compare by their ordered actions, not their rendered descriptions.
+
+    >>> from .configuration import PrintManualLaunchOptions
+    >>> action = PrintManualLaunchOptions('%command%')
+    >>> ActionPlan([action]) == ActionPlan((action,))
+    True
+    >>> list(ActionPlan([action]).preview())
+    ['1. Print manual Steam launch options', '   %command%']
+    >>> ActionPlan(['not an action'])
+    Traceback (most recent call last):
+        ...
+    TypeError: An action plan may contain only actions
+    """
 
     actions: Tuple[Action, ...]
 
@@ -79,7 +93,16 @@ class AlternativeAction(Action):
     """Try ordered, authorized action subsets using the same executor.
 
     Only AlternativeRequired permits fallback. Completed side effects are
-    retained; cancellation and all other exceptions stop execution.
+    retained; all other exceptions stop execution.
+
+    >>> from .configuration import PrintManualLaunchOptions
+    >>> action = PrintManualLaunchOptions('%command%')
+    >>> AlternativeAction((action,)).alternatives == (ActionPlan([action]),)
+    True
+    >>> AlternativeAction(())
+    Traceback (most recent call last):
+        ...
+    ValueError: Expected nonempty alternative action subsets
     """
 
     alternatives: tuple
