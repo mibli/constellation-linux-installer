@@ -112,3 +112,25 @@ def confirm_overridable(arg, prompt, destructive=False, default=False):
         "Interactive confirmation required; use " + ", ".join(("--" + flag for flag in required_flags)) + " explicitly"
     )
     return confirm(prompt, default)
+
+
+def authorize_plan(args, plan, prompt, destructive=False):
+    """Preview once, optionally omit application backups, then authorize."""
+    from .actions import ActionPlan, BackupFiles
+
+    preview_plan(plan)
+    if args.dry_run:
+        LOG.info('Preview only; no installation changes made.')
+        return None
+    if args.backup is None and not args.yes and any(
+        isinstance(action, BackupFiles) for action in plan
+    ):
+        if not confirm('Back up the listed files?', default=True):
+            plan = ActionPlan(
+                action for action in plan if not isinstance(action, BackupFiles)
+            )
+            preview_plan(plan)
+    if not confirm_overridable(args, prompt, destructive=destructive):
+        LOG.info('Cancelled. No installation changes made.')
+        return None
+    return plan
