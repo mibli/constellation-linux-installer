@@ -3,30 +3,11 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from .base import Action, ActionPlan
-from .context import Resource
+from .base import Action
 from .managed import ManagedAction
 from ..payload import staged_payload_matches, verify_payload
 from ..terminal import requirement_summary
 from ..utils import require
-
-
-@dataclass(frozen=True)
-class VerifyDeploymentState(ManagedAction):
-    active: bool
-    deployed_profile: object
-
-    @property
-    def description(self):
-        return 'Verify deployment state has not changed'
-
-    def execute(self, context):
-        game = context.rpc.get_game(self.game)
-        require(
-            (game.get('deploy_active'), game.get('last_deployed_profile'))
-            == (self.active, self.deployed_profile),
-            'Deployment changed after preflight; rerun checks'
-        )
 
 
 @dataclass(frozen=True)
@@ -90,35 +71,6 @@ class VerifyDeployment(Action):
 
 
 @dataclass(frozen=True)
-class VerifyLocalPlan(Action):
-    archive: Path
-    files: tuple
-    update: bool
-    with_ncrypt: bool
-    launcher: Path
-    actions: ActionPlan
-
-    needs = (Resource.LOCAL_FILES,)
-
-    @property
-    def description(self):
-        return 'Verify authorized local installation plan'
-
-    def execute(self, context):
-        # Local import avoids a dependency cycle with shared planning.
-        from ..common import common_plan
-
-        launcher, actions = common_plan(
-            self.archive, context.game, context.prefix, self.files,
-            self.update, self.with_ncrypt
-        )
-        require(
-            launcher == self.launcher and ActionPlan(actions) == self.actions,
-            'Local installation plan changed during deployment; rerun preview'
-        )
-
-
-@dataclass(frozen=True)
 class VerifyClientRemoved(Action):
     @property
     def description(self):
@@ -129,22 +81,3 @@ class VerifyClientRemoved(Action):
 
         require(not (context.game/CLIENT).exists(),
                 'Client still exists in game directory after managed removal; inspect Amethyst before retrying')
-
-
-@dataclass(frozen=True)
-class VerifyRemovalPlan(Action):
-    removal: object
-    approved: object
-
-    @property
-    def description(self):
-        return 'Verify authorized Amethyst removal plan'
-
-    def preview(self):
-        yield self.description
-        yield f'Mod: {self.approved.name}'
-        yield f'Path: {self.approved.path}'
-
-    def execute(self, context):
-        require(self.removal.plan() == self.approved,
-                'Amethyst state changed since preview; rerun uninstall')
