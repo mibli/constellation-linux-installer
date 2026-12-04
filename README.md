@@ -100,9 +100,12 @@ and provide access to the corresponding source as required by the license.
 ## Development checks
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 tests/run.py
 bash -n deploy.sh
 ```
+
+The runner includes unit tests and doctests, buffering output and installer
+logs so successful tests stay quiet and failures retain diagnostics.
 
 These tests use temporary directories and do not touch Steam or Amethyst.
 Full installation, update and removal still require integration testing on an
