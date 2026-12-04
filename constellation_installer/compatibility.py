@@ -4,8 +4,8 @@ import logging
 import re
 import struct
 
-from .payload import sha
-from .safety import require
+from .exceptions import ReplacementRequired
+from .utils import require, sha
 
 LOG = logging.getLogger("constellation")
 
@@ -44,7 +44,7 @@ def compatibility_payload(archive):
     return archive/'linux-compat/ncrypt.dll'
 
 
-def compatibility_plan(archive, launcher, update, with_ncrypt=False, owned_files=None):
+def compatibility_plan(archive, launcher, allow_replacement, with_ncrypt=False, owned_files=None):
     dst = launcher.parent/'ncrypt.dll'
     if launcher.parent.is_dir():
         require(not any(p.name.casefold() == 'ncrypt.dll' and p.name != 'ncrypt.dll'
@@ -67,7 +67,8 @@ def compatibility_plan(archive, launcher, update, with_ncrypt=False, owned_files
         entry = (owned_files or {}).get(str(dst), {})
         require(entry.get('kind') == 'launcher' and entry.get('sha256') == old,
                 'Different unowned or modified ncrypt.dll: inspect/remove it manually before installing')
-        require(update, 'Bundled NCrypt differs; use --update explicitly')
+        if not allow_replacement:
+            raise ReplacementRequired('Bundled NCrypt differs')
     else:
         old = None
     LOG.info(
