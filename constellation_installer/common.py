@@ -9,7 +9,7 @@ import zipfile
 from . import backup as backup_module
 from . import compatibility, steam
 from .actions import (
-    BackupFiles, LocalContext, SetSteamLaunchOptions, WriteFile, ownership, plan_execute
+    BackupFiles, ExecutionContext, SetSteamLaunchOptions, WriteFile, ownership, plan_execute
 )
 from .exceptions import SteamConfigurationRequired
 from .payload import CLIENT
@@ -159,7 +159,7 @@ def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
 
 
 def apply_common(plan, pfx, game):
-    context = LocalContext(game, pfx, ownership(game, pfx))
+    context = ExecutionContext(game, pfx, ownership(game, pfx))
     require(plan_execute(plan, context), 'Local installation interrupted')
 
 
@@ -184,7 +184,7 @@ def backup_files(a, game, pfx, paths):
 
 def execute_backup(a, game, pfx, paths):
     action = BackupFiles(tuple(paths), a.backup_dir)
-    context = LocalContext(game, pfx, {})
+    context = ExecutionContext(game, pfx, {})
     require(
         plan_execute([action], context),
         'Backup interrupted'
