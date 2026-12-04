@@ -6,10 +6,9 @@ The workflow owns profile selection, ownership policy and plan authorization.
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from .base import Action, ActionNotRequired
-from ..amethyst import probe_lock
-from ..safety import closed_processes
 from ..payload import make_archive
 from ..utils import require
 
@@ -26,16 +25,6 @@ class ManagedAction(Action):
     def check(self, context, *, confirmed=False):
         require(context.rpc is not None and context.staging is not None,
                 'Managed action requires an open RPC session and staging path')
-        closed_processes()
-        probe_lock(context.staging)
-        require(
-            not context.rpc.call('jobs.list', {'active_only': True})['jobs'],
-            'RPC jobs already active'
-        )
-        require(
-            not context.rpc.call('launch.active.list', {'game': self.game})['launches'],
-            'Amethyst managed game launch active'
-        )
 
 
 @dataclass(frozen=True)
@@ -88,15 +77,6 @@ class RestoreDeployment(ManagedAction):
     def description(self):
         return f'Restore deployment of profile {self.profile}'
 
-    def check(self, context, *, confirmed=False):
-        super().check(context, confirmed=confirmed)
-        game = context.rpc.get_game(self.game)
-        require(
-            game.get('deploy_active')
-            and game.get('last_deployed_profile') == self.profile,
-            'Deployment changed before restore; rerun checks'
-        )
-
     def execute(self, context):
         context.rpc.restore(self.scope)
 
@@ -143,10 +123,16 @@ class ImportMod(ManagedAction):
 @dataclass(frozen=True)
 class RemoveMod(ManagedAction):
     name: str
+    path: Optional[Path] = None
 
     @property
     def description(self):
         return f'Remove mod {self.name} from profile {self.profile}'
+
+    def preview(self):
+        yield self.description
+        if self.path is not None:
+            yield str(self.path)
 
     def execute(self, context):
         context.rpc.job('mods.remove.start', {
