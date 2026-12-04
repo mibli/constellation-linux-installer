@@ -6,6 +6,7 @@ not mutate installation state during prerequisite checks.
 
 from abc import ABC, abstractmethod
 from contextlib import ExitStack
+from dataclasses import dataclass
 import logging
 
 from ..exceptions import InstallerError
@@ -23,6 +24,10 @@ class ConfirmationRequired(InstallerError):
 
 class ActionNotRequired(InstallerError):
     """The desired state already exists; skip before mutation."""
+
+
+class AlternativeRequired(InstallerError):
+    """Explicitly permit a pre-authorized fallback; never implies rollback."""
 
 
 class Action(ABC):
@@ -45,6 +50,38 @@ class Action(ABC):
     @abstractmethod
     def execute(self, context):
         """Perform the operation and verify its relevant postconditions."""
+
+
+@dataclass(frozen=True, init=False)
+class AlternativeAction(Action):
+    """Try ordered, authorized action subsets using the same executor.
+
+    Only AlternativeRequired permits fallback. Completed side effects are
+    retained; cancellation and all other exceptions stop execution.
+    """
+
+    alternatives: tuple
+
+    def __init__(self, *alternatives):
+        branches = tuple(tuple(branch) for branch in alternatives)
+        if not branches or any(not branch for branch in branches):
+            raise ValueError('Expected nonempty alternative action subsets')
+        object.__setattr__(self, 'alternatives', branches)
+
+    @property
+    def description(self):
+        return 'Execute first viable authorized alternative'
+
+    def execute(self, context):
+        return self.execute_alternatives(context)
+
+    def execute_alternatives(self, context, confirm_action=None):
+        for branch in self.alternatives:
+            try:
+                return plan_execute(branch, context, confirm_action)
+            except AlternativeRequired as exc:
+                LOG.warning('Alternative unavailable: %s', exc)
+        raise PrerequisiteNotMet('No viable authorized alternative')
 
 
 def plan_execute(plan, context, confirm_action=None):
@@ -90,6 +127,10 @@ def plan_execute(plan, context, confirm_action=None):
                 continue
 
             LOG.info('%s', action.description)
-            action.execute(context)
+            if isinstance(action, AlternativeAction):
+                if not action.execute_alternatives(context, confirm_action):
+                    return False
+            else:
+                action.execute(context)
 
     return True
