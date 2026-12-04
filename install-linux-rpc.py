@@ -21,6 +21,7 @@ from constellation_installer.amethyst import (
     Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
 )
 from constellation_installer.actions import plan_execute
+from constellation_installer.config_actions import BackupFiles, SetSteamLaunchOptions
 from constellation_installer.local_actions import (
     LocalContext, RemoveFile, WriteFile, ownership, ownership_path, safe_file
 )
@@ -112,34 +113,17 @@ def steam_options_plan(a, launcher):
     return (path, snapshot, old, new, options)
 
 
-def backup_steam_options(path, old, options):
-    destination = backup_module.backup_configuration(
-        steam.launch_options_backup_data(path, old, options),
-        'steam-launch-options.json',
-        'steam-launch-options'
-    )
-    LOG.info(
-        "\n"
-        "Previous Steam launch options backed up to:\n"
-        "  %s\n"
-        "  Keep this private; launch arguments may contain sensitive values.\n",
-        destination
-    )
-    return destination
-
-
 def finish_steam_options(a, launcher, plan):
     options = launch_options(launcher, a.with_ncrypt)
     if plan is not None:
         path, snapshot, old, new, desired = plan
         try:
-            require(not steam.steam_running(), 'Steam started after the preview')
-            require(steam.steam_config_snapshot(path) == snapshot,
-                    'Steam config changed after the preview')
             require(desired == options, 'Launch options changed after the preview')
-            if new != snapshot[0]:
-                backup_steam_options(path, old, options)
-            steam.apply_launch_options(path, snapshot, new)
+            action = SetSteamLaunchOptions(path, snapshot, old, new, options)
+            require(
+                plan_execute([action], None, lambda action, exc: False),
+                'Steam configuration interrupted'
+            )
             LOG.info('\nSteam launch options configured for account %s.\n',
                      path.parent.parent.name)
             return
@@ -644,7 +628,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     # lock while the native service is executing its own jobs.
     if a.backup and backup:
         with direct_manager_guard(staging_roots):
-            backup_files(a, game, pfx, backup)
+            execute_backup(a, game, pfx, backup)
     if managed_plan:
         removal.apply(managed_plan)
     closed_processes()
@@ -688,6 +672,15 @@ def backup_selection(a, pfx, paths):
 def backup_files(a, game, pfx, paths):
     return backup_module.backup_files(
         game, pfx, backup_selection(a, pfx, paths), backup_dir=a.backup_dir
+    )
+
+
+def execute_backup(a, game, pfx, paths):
+    action = BackupFiles(tuple(paths), a.backup_dir)
+    context = LocalContext(game, pfx, {})
+    require(
+        plan_execute([action], context, lambda action, exc: False),
+        'Backup interrupted'
     )
 
 
@@ -852,7 +845,7 @@ def standalone(a, archive, game, pfx, files, version):
             'Amethyst ownership changed; rerun checks')
     with direct_manager_guard(staging_roots):
         if a.backup and backup:
-            backup_files(a, game, pfx, backup)
+            execute_backup(a, game, pfx, backup)
         apply_common(plan, pfx, game, manual=True)
     LOG.info('\nACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.\n')
     finish_steam_options(a, launcher, steam_plan)
@@ -1105,7 +1098,7 @@ def amethyst_main():
         closed_processes()
         probe_lock(staging)
         if a.backup and backup:
-            backup_files(a, game, pfx, backup)
+            execute_backup(a, game, pfx, backup)
         # Do not acquire or hold the lock during RPC. The manager owns it.
         fresh = rpc.get_game(APP)
         require((fresh.get('deploy_active'), fresh.get('last_deployed_profile')) == (g.get(
