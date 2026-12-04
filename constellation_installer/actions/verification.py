@@ -129,3 +129,17 @@ class VerifyClientRemoved(Action):
 
         require(not (context.game/CLIENT).exists(),
                 'Client still exists in game directory after managed removal; inspect Amethyst before retrying')
+
+
+@dataclass(frozen=True)
+class VerifyRemovalPlan(Action):
+    removal: object
+    approved: tuple
+
+    @property
+    def description(self):
+        return 'Verify authorized Amethyst removal plan'
+
+    def execute(self, context):
+        require(self.removal.plan() == self.approved,
+                'Amethyst state changed since preview; rerun uninstall')
