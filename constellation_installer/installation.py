@@ -15,8 +15,8 @@ from .common import (
 )
 from .actions import (
     ActionPlan, BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
-    SetModEnabled, SetPluginEnabled, VerifyDeployment, VerifyDeploymentState,
-    VerifyLocalPlan, VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership,
+    SetModEnabled, SetPluginEnabled, VerifyDeployment,
+    VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership,
     plan_execute
 )
 from .payload import staged_payload_matches
@@ -191,10 +191,6 @@ def select_managed_client(a, files, profiles, current, mods):
 
 def managed_client_actions(profile, g, name, same, replace, files, dependencies, catalogue, game):
     actions = []
-    actions.append(
-        VerifyDeploymentState(APP, profile, g.get('deploy_active'),
-                              g.get('last_deployed_profile'))
-    )
     if g.get('deploy_active'):
         actions.append(RestoreDeployment(APP, g['last_deployed_profile']))
     if not same:
@@ -247,9 +243,6 @@ def standalone(a, archive, game, pfx, files, version):
         LOG.info('Cancelled. No installation changes made.')
         return 1
     closed_processes()
-    fresh_roots, fresh_mods = manager_inventory(game, a.amethyst_config)
-    require((fresh_roots, fresh_mods) == (staging_roots, manager_mods),
-            'Amethyst ownership changed; rerun checks')
     context = ExecutionContext(
         game, pfx, ownership(game, pfx), staging_roots=tuple(sorted(staging_roots))
     )
@@ -291,9 +284,6 @@ def managed_installation(a, archive, game, pfx, files, version):
         client_actions = managed_client_actions(
             a.profile, g, name, same, replace, files, dependencies, catalogue, game
         )
-        client_actions.append(VerifyLocalPlan(
-            archive, tuple(files), a.update, a.with_ncrypt, launcher, ActionPlan(plan)
-        ))
         client_actions.extend(plan)
         if not a.install:
             preview_plan(ActionPlan(client_actions))
