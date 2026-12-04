@@ -19,10 +19,6 @@ class PrerequisiteNotMet(InstallerError):
     """The action cannot safely proceed."""
 
 
-class ConfirmationRequired(InstallerError):
-    """An action needs authorization before making any changes."""
-
-
 class ActionNotRequired(InstallerError):
     """The desired state already exists; skip before mutation."""
 
@@ -45,12 +41,8 @@ class Action(ABC):
         """Describe this operation without inspecting or changing state."""
         return (self.description,)
 
-    def check(self, context, *, confirmed=False):
-        """Validate current prerequisites, raising before any mutation.
-
-        Confirmation only authorizes the operation; safety checks must
-        still be performed when confirmed is True.
-        """
+    def check(self, context):
+        """Validate prerequisites before mutation."""
 
     @abstractmethod
     def execute(self, context):
@@ -110,64 +102,32 @@ class AlternativeAction(Action):
                 yield f'  {line}'
 
     def execute(self, context):
-        return self.execute_alternatives(context)
-
-    def execute_alternatives(self, context, confirm_action=None):
+        # The outer executor holds no resources for this composite action.
         for branch in self.alternatives:
             try:
-                return plan_execute(branch, context, confirm_action)
+                return plan_execute(branch, context)
             except AlternativeRequired as exc:
                 LOG.warning('Alternative unavailable: %s', exc)
         raise PrerequisiteNotMet('No viable authorized alternative')
 
 
-def plan_execute(plan, context, confirm_action=None):
-    """Execute an already previewed and authorized plan in order.
-
-    confirm_action receives the action and its ConfirmationRequired
-    exception. Return False if authorization is declined. Other exceptions
-    propagate; never automatically retry an execution that may have mutated
-    state. Previously completed actions are not rolled back.
-    """
+def plan_execute(plan, context):
+    """Execute an authorized plan; release resources on success or failure."""
     with ExitStack() as resources:
         held = ()
         for action in plan:
             required = tuple(action.needs)
             if required != held:
                 resources.close()
-                held = ()
                 for resource in required:
                     context.before_acquire(resource)
                     resources.enter_context(context.resource(resource))
                 held = required
-
             try:
-                try:
-                    action.check(context)
-                except ConfirmationRequired as exc:
-                    # Do not keep filesystem locks across an interactive prompt.
-                    resources.close()
-                    held = ()
-                    if confirm_action is None or not confirm_action(action, exc):
-                        LOG.info(
-                            "Action declined: %s\n"
-                            "Remaining actions will not be executed.",
-                            action.description)
-                        return False
-                    for resource in required:
-                        context.before_acquire(resource)
-                        resources.enter_context(context.resource(resource))
-                    held = required
-                    action.check(context, confirmed=True)
+                action.check(context)
             except ActionNotRequired as exc:
                 LOG.debug('Skipping %s: %s', action.description, exc)
                 continue
-
             LOG.info('%s', action.description)
-            if isinstance(action, AlternativeAction):
-                if not action.execute_alternatives(context, confirm_action):
-                    return False
-            else:
-                action.execute(context)
-
+            action.execute(context)
     return True
