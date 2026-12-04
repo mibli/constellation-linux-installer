@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .base import Action
+from .context import Resource
 from .managed import ManagedAction
 from ..payload import staged_payload_matches, verify_payload
 from ..terminal import requirement_summary
@@ -86,3 +87,45 @@ class VerifyDeployment(Action):
             )
         require(not (self.game/'Data/SFSE/Plugins/ConstellationPlugin.dll').exists(),
                 'Legacy client appeared after deployment')
+
+
+@dataclass(frozen=True)
+class VerifyLocalPlan(Action):
+    archive: Path
+    files: tuple
+    update: bool
+    with_ncrypt: bool
+    launcher: Path
+    actions: tuple
+
+    needs = (Resource.LOCAL_FILES,)
+
+    @property
+    def description(self):
+        return 'Verify authorized local installation plan'
+
+    def execute(self, context):
+        # Local import avoids a dependency cycle with shared planning.
+        from ..common import common_plan
+
+        launcher, actions = common_plan(
+            self.archive, context.game, context.prefix, self.files,
+            self.update, self.with_ncrypt
+        )
+        require(
+            launcher == self.launcher and tuple(actions) == self.actions,
+            'Local installation plan changed during deployment; rerun preview'
+        )
+
+
+@dataclass(frozen=True)
+class VerifyClientRemoved(Action):
+    @property
+    def description(self):
+        return 'Verify managed client removal'
+
+    def execute(self, context):
+        from ..payload import CLIENT
+
+        require(not (context.game/CLIENT).exists(),
+                'Client still exists in game directory after managed removal; inspect Amethyst before retrying')
