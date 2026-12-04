@@ -8,13 +8,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .rpc import RPC
+from .exceptions import AmethystConfigurationRequired
+from .utils import require
 
 LOG = logging.getLogger("constellation")
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def probe_lock(staging):
@@ -47,7 +44,7 @@ def config_paths(game, pfx, override):
             continue
         file = root.expanduser()/'games/Starfield/paths.json'
         LOG.debug('Amethyst configuration candidate (%s): %s',
-                  '--amethyst-config' if override else 'standard location', file)
+                  'explicit path' if override else 'standard location', file)
         if not file.is_file():
             LOG.debug('Amethyst configuration absent: %s', file)
             continue
@@ -61,8 +58,8 @@ def config_paths(game, pfx, override):
         else:
             LOG.debug(
                 "Amethyst configuration does not match selected game/prefix: %s", file)
-    require(len(matches) == 1,
-            'Cannot uniquely match Amethyst paths.json to discovered Steam game/prefix; use --amethyst-config')
+    if len(matches) != 1:
+        raise AmethystConfigurationRequired('Cannot uniquely match Amethyst paths.json to discovered Steam game/prefix')
     return matches[0]
 
 
