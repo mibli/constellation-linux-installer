@@ -22,6 +22,11 @@ from constellation_installer import cli, compatibility, steam
 from constellation_installer.amethyst import (
     Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
 )
+from constellation_installer.actions import plan_execute
+from constellation_installer.managed_actions import (
+    DeployProfile, ImportMod, ManagedContext, RemoveMod, RestoreDeployment,
+    SetModEnabled, SetPluginEnabled
+)
 from constellation_installer.compatibility import compatibility_payload
 from constellation_installer.exceptions import (
     AmethystConfigurationRequired, GameSelectionRequired, GameVersionRequired,
@@ -430,22 +435,25 @@ class ManagedRemoval:
         """Revalidate the preview, then delegate every mutation to the service."""
         require(self.plan() == plan,
                 'Amethyst state changed since preview; rerun uninstall')
-        name, path, enabled, plugin, active, _ = plan
+        name, _, enabled, plugin, active, _ = plan
+        profile = self.args.profile
+        context = ManagedContext(self.rpc, self.staging)
+        actions = []
         if plugin:
-            self.rpc.set_plugins_enabled(self.scope, [{'name': plugin, 'enabled': False}])
+            actions.append(SetPluginEnabled(APP, profile, plugin, False))
         if active:
-            closed_processes()
-            self.rpc.restore(self.scope)
+            actions.append(RestoreDeployment(APP, profile))
         if enabled:
-            self.rpc.set_mods_enabled(self.scope, [{'name': name, 'enabled': False}])
-        self.rpc.job('mods.remove.start', {
-                     **self.scope, 'mods': [name], 'confirm': True})
-        remaining = self.rpc.list_mods(APP, self.args.profile)
-        require(not any(row.get('kind') == 'mod' and row['name'] == name for row in remaining),
-                'Amethyst still lists the removed mod; inspect its job history')
+            actions.append(SetModEnabled(APP, profile, name, False))
+        actions.append(RemoveMod(APP, profile, name))
         if active:
-            closed_processes()
-            self.rpc.deploy(self.scope, {'backup': False, 'root_folder_enabled': True})
+            actions.append(DeployProfile(APP, profile))
+        # The complete removal plan has already been authorized. Unexpected
+        # additional confirmation requirements must stop local removal too.
+        require(
+            plan_execute(actions, context, lambda action, exc: False),
+            'Managed removal interrupted; local removal will not proceed'
+        )
         require(not (self.game / CLIENT).exists(),
                 'Client still exists in game directory after managed removal; inspect Amethyst before retrying')
         LOG.info('Removed "%s" through Amethyst.', name)
@@ -1168,15 +1176,17 @@ def amethyst_main():
         fresh = rpc.get_game(APP)
         require((fresh.get('deploy_active'), fresh.get('last_deployed_profile')) == (g.get(
             'deploy_active'), g.get('last_deployed_profile')), 'Deployment changed after preflight; rerun checks')
+        context = ManagedContext(rpc, staging)
+        actions = []
         if g.get('deploy_active'):
-            closed_processes()
-            probe_lock(staging)
-            rpc.restore({'game': APP, 'profile': g['last_deployed_profile']})
-        scope = {'game': APP, 'profile': a.profile}
+            actions.append(RestoreDeployment(APP, g['last_deployed_profile']))
         if not same:
             client_zip = make_archive(files)
-            rpc.job('downloads.install.start', {**scope, 'archive_path': str(client_zip), 'name': name,
-                    'if_exists': 'replace' if replace else 'fail', 'installer_policy': 'reject', 'interactive': False})
+            actions.append(ImportMod(APP, a.profile, name, client_zip, replace))
+        # Authorization covers the previewed changes only.
+        if not plan_execute(actions, context, lambda action, exc: False):
+            return 1
+        scope = {'game': APP, 'profile': a.profile}
         current = mods(a.profile)
         row = next((x for x in current if x.get('kind')
                    == 'mod' and x['name'] == name), None)
@@ -1188,13 +1198,19 @@ def amethyst_main():
             requirements = rpc.call('mods.requirements.get', {
                                     **scope, 'mods': [name]})
             requirement_summary(requirements)
+        actions = []
         if not row.get('enabled'):
-            rpc.set_mods_enabled(scope, [{'name': name, 'enabled': True}])
+            actions.append(SetModEnabled(APP, a.profile, name, True))
+        if not plan_execute(actions, context, lambda action, exc: False):
+            return 1
         # Let the API validate the plugin name; inventory first for diagnosis.
         rpc.list_plugins(scope)
-        rpc.set_plugins_enabled(scope, [{'name': 'ConstellationMP.esm', 'enabled': True}])
-        closed_processes()
-        rpc.deploy(scope, {'backup': False, 'root_folder_enabled': True})
+        actions = [
+            SetPluginEnabled(APP, a.profile, 'ConstellationMP.esm', True),
+            DeployProfile(APP, a.profile)
+        ]
+        if not plan_execute(actions, context, lambda action, exc: False):
+            return 1
         missing = verify_payload(files, game)
         require(not missing, 'Deployment hash mismatch/missing: ' +
                 ', '.join(missing))
