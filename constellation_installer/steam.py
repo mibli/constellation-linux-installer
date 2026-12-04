@@ -5,13 +5,11 @@ import os
 import re
 from pathlib import Path
 
+from .exceptions import GameSelectionRequired, PrefixSelectionRequired, SteamConfigurationRequired
+from .utils import require
+
 LOG = logging.getLogger("constellation")
 APP = "1716740"
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def vdf(path):
@@ -50,7 +48,7 @@ def discover(root_override=None):
     games, libraries, seen = {}, set(), set()
     for root in roots:
         LOG.debug("Steam root candidate (%s): %s",
-                  "--steam-root" if root_override else "standard location", root)
+                  "explicit path" if root_override else "standard location", root)
         root = root.expanduser().resolve()
         if root in seen or not root.is_dir():
             LOG.debug("Steam root skipped (duplicate or missing): %s", root)
@@ -129,9 +127,9 @@ def steam_running():
     return False
 
 
-def steam_config_path(a):
+def steam_config_path(steam_root=None, steam_account=None):
     home = Path.home()
-    roots = [a.steam_root] if a.steam_root else [home/'.steam/steam', home/'.steam/root',
+    roots = [steam_root] if steam_root else [home/'.steam/steam', home/'.steam/root',
                                                  Path(os.environ.get('XDG_DATA_HOME', str(
                                                      home/'.local/share')))/'Steam',
                                                  home/'.var/app/com.valvesoftware.Steam/data/Steam',
@@ -142,11 +140,12 @@ def steam_config_path(a):
             account = path.parent.parent.name
             if not account.isascii() or not account.isdecimal() or account == '0':
                 continue
-            if a.steam_account and account != a.steam_account:
+            if steam_account and account != steam_account:
                 continue
             if path.is_file():
                 paths.add(path)
-    require(len(paths) == 1, 'Cannot uniquely select Steam user config; use --steam-root / --steam-account ACCOUNT_ID or configure manually')
+    if len(paths) != 1:
+        raise SteamConfigurationRequired('Cannot uniquely select Steam user config')
     return paths.pop()
 
 
@@ -241,18 +240,18 @@ def steam_vdf_launch_options(raw, options):
     return old, bom + new.encode('utf-8')
 
 
-def discover_installation(args):
+def discover_installation(steam_root=None, game_override=None, prefix_override=None):
     """Resolve the selected Starfield installation and initialized Proton prefix."""
-    games, libs = discover(args.steam_root)
+    games, libs = discover(steam_root)
     game = (
-        args.game.expanduser().resolve() if args.game else
+        game_override.expanduser().resolve() if game_override else
         next(iter(games)) if len(games) == 1 else
         None
     )
-    require(game is not None and (game/'Starfield.exe').is_file(),
-            f'Cannot uniquely discover Starfield: {list(games)}; specify --game')
+    if game is None or not (game/'Starfield.exe').is_file():
+        raise GameSelectionRequired(f'Cannot uniquely discover Starfield: {list(games)}')
     LOG.debug('Selected Starfield path (%s): %s',
-              '--game override' if args.game else 'Steam app manifest', game)
+              'explicit path' if game_override else 'Steam app manifest', game)
     preferred = games.get(game, game.parent.parent.parent)
     LOG.debug('Preferred Steam library for prefix discovery: %s', preferred)
 
@@ -264,12 +263,24 @@ def discover_installation(args):
         LOG.debug('Proton prefix candidate from Steam library %s: %s (system.reg exists=%s)',
                   lib, marker.parent, marker.is_file())
     pfx = (
-        args.prefix.expanduser().resolve() if args.prefix else
+        prefix_override.expanduser().resolve() if prefix_override else
         candidates[0] if len(candidates) == 1 else
         None
     )
-    require(pfx is not None and (pfx/'system.reg').is_file(),
-            'Cannot uniquely discover initialized Proton prefix; specify --prefix')
+    if pfx is None or not (pfx/'system.reg').is_file():
+        raise PrefixSelectionRequired('Cannot uniquely discover initialized Proton prefix')
     LOG.debug('Selected Proton prefix (%s): %s',
-              '--prefix override' if args.prefix else 'Steam library compatdata with system.reg', pfx)
+              'explicit path' if prefix_override else 'Steam library compatdata with system.reg', pfx)
     return game, pfx
+
+
+def launch_options_backup_data(path, old, options, appid=APP):
+    """Describe the original and proposed values without writing a backup."""
+    return {
+        'schema': 1,
+        'appid': appid,
+        'steam_account_id': path.parent.parent.name,
+        'config': str(path),
+        'original': {'present': old is not None, 'value': old},
+        'replacement': options,
+    }
