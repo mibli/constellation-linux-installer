@@ -14,7 +14,7 @@ from constellation_installer.exceptions import (
     PrefixSelectionRequired, ReplacementRequired
 )
 from constellation_installer.installation import managed_installation, standalone
-from constellation_installer.local_actions import ownership
+from constellation_installer.actions import ownership
 from constellation_installer.payload import payload, release_version
 from constellation_installer.prerequisites import dependency_check, dependency_paths
 from constellation_installer.removal import uninstall
