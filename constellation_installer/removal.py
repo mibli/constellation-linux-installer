@@ -60,7 +60,7 @@ class ManagedRemoval:
         self.staging = staging
         self.args = args
         self.detected_names = detected_names
-        self.scope = {'game': APP, 'profile': args.profile}
+        self.scope = {'game': APP}
         handshake = rpc.call('system.handshake', {'protocol_version': 1})
         require(handshake['protocol']['version'] ==
                 1, 'Unsupported Amethyst protocol')
@@ -72,7 +72,6 @@ class ManagedRemoval:
     def inventory(self):
         """Return a comparable snapshot, including other profiles' references."""
         rpc = self.rpc
-        closed_processes()
         probe_lock(self.staging)
         require(not rpc.call('jobs.list', {'active_only': True})[
                 'jobs'], 'RPC jobs already active')
@@ -83,10 +82,9 @@ class ManagedRemoval:
         ) == self.game, 'RPC game path does not match discovered Steam game')
         profiles = rpc.list_profiles(APP)
         byname = {profile['name']: profile for profile in profiles}
-        require(self.args.profile in byname,
-                'Target profile absent; select an existing --profile')
-        require(not byname[self.args.profile].get(
-            'is_group'), 'Profile groups are not supported')
+        self.args.profile = rpc.current_profile(game, profiles)
+        self.scope['profile'] = self.args.profile
+        LOG.info('Current Amethyst profile: %s', self.args.profile)
         rows = {}
         for profile in byname:
             rows[profile] = rpc.list_mods(APP, profile)
@@ -113,10 +111,10 @@ class ManagedRemoval:
             elsewhere = [(profile, row['name']) for profile, mods in rows.items()
                          for row in mods if self.is_client(row)]
             require(not elsewhere and not self.detected_names,
-                    'Constellation exists outside the selected profile or is not in its RPC inventory; select its owning --profile or inspect Amethyst')
+                    'Constellation exists outside the selected profile or is not in its RPC inventory; select its owning profile in Amethyst or inspect Amethyst')
             return None
         require(len(candidates) == 1,
-                'Multiple Constellation mods found; select one with --mod-name')
+                'Multiple Constellation mods found: ' + ', '.join(row['name'] for row in candidates) + '; specify --mod-name')
         row = candidates[0]
         name = row['name']
         path = Path(row['path']).resolve()
@@ -445,8 +443,8 @@ def prepare_removal_backup(a, pfx, selected):
         if set(backup) != set(selected):
             preview_group('Files excluded from backup by policy',
                           set(selected)-set(backup))
-        if a.wizard and not a.backup:
-            a.backup = confirm("Back up the selected removal files (excluding any listed exceptions)?", default=False)
+        if a.backup is None:
+            a.backup = True if a.yes else confirm("Back up the selected removal files (excluding any listed exceptions)?", default=True)
     elif a.backup:
         LOG.info('No files eligible for backup under current policy.')
     return backup
@@ -507,7 +505,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     ) if a.uninstall else []
     purge = inspect_purge_files(a.archive, config, session) if a.purge else []
     environment = RemovalEnvironment(tuple(installed + purge), managed_plan, manager)
-    decisions = RemovalDecisions(a.uninstall, a.purge, a.profile, backup_dir=a.backup_dir)
+    decisions = RemovalDecisions(a.uninstall, a.purge, getattr(a, 'profile', None), backup_dir=a.backup_dir)
     changes = make_plan(environment, decisions)
     selected = [action.destination for action in changes if isinstance(action, RemoveFile)]
     report_removal_policy(a, config, session, launcher, selected, managed_plan)
@@ -520,7 +518,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
         return 0
     prepare_removal_backup(a, pfx, selected)
     plan = make_plan(environment, RemovalDecisions(
-        a.uninstall, a.purge, a.profile, a.backup, a.backup_dir
+        a.uninstall, a.purge, getattr(a, 'profile', None), a.backup, a.backup_dir
     ))
     preview_plan(plan)
     action = (
