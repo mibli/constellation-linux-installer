@@ -13,8 +13,7 @@ from .managed import (
 )
 
 from .verification import (
-    VerifyClientRemoved, VerifyDeployment, VerifyDeploymentState, VerifyLocalPlan,
-    VerifyPluginInventory, VerifyRemovalPlan, VerifyStagedPayload
+    VerifyClientRemoved, VerifyDeployment, VerifyPluginInventory, VerifyStagedPayload
 )
 
 __all__ = [
@@ -23,6 +22,5 @@ __all__ = [
     'ExecutionContext', 'Resource', 'RemoveFile', 'WriteFile', 'ownership', 'ownership_path', 'safe_file',
     'DeployProfile', 'ImportMod', 'RemoveMod',
     'RestoreDeployment', 'SetModEnabled', 'SetPluginEnabled',
-    'VerifyClientRemoved', 'VerifyDeployment', 'VerifyDeploymentState', 'VerifyLocalPlan',
-    'VerifyPluginInventory', 'VerifyRemovalPlan', 'VerifyStagedPayload'
+    'VerifyClientRemoved', 'VerifyDeployment', 'VerifyPluginInventory', 'VerifyStagedPayload'
 ]
