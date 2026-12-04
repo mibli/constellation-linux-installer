@@ -183,7 +183,7 @@ class ManagedRemoval:
         # The complete removal plan has already been authorized. Unexpected
         # additional confirmation requirements must stop local removal too.
         require(
-            plan_execute(actions, context, lambda action, exc: False),
+            plan_execute(actions, context),
             'Managed removal interrupted; local removal will not proceed'
         )
         require(not (self.game / CLIENT).exists(),
@@ -449,7 +449,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
             RemoveFile(dst, digest, forget_ownership=False)
             for dst, digest in extra
         )
-        if not plan_execute(actions, context, lambda action, exc: False):
+        if not plan_execute(actions, context):
             return 1
     LOG.info('Completed: %d local file(s) removed%s.', len(selected),
              ' and one Amethyst mod removed' if managed_plan else '')
