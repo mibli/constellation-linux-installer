@@ -31,7 +31,7 @@ module_files=(
     __init__.py amethyst.py backup.py cli.py common.py
     compatibility.py exceptions.py installation.py payload.py prerequisites.py
     removal.py rpc.py safety.py steam.py terminal.py utils.py
-    actions/__init__.py actions/base.py actions/local.py actions/managed.py
+    actions/__init__.py actions/base.py actions/context.py actions/local.py actions/managed.py
     actions/configuration.py actions/verification.py
 )
 [[ ! -L "$target/$package/actions" ]] || fail 'Remove the existing actions directory symlink before deployment.'
