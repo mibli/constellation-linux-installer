@@ -10,6 +10,7 @@ import tempfile
 from typing import Optional
 
 from .base import Action
+from .context import Resource
 from ..compatibility import compatibility_payload
 from ..utils import require, sha
 
@@ -53,14 +54,9 @@ def safe_file(path):
 
 
 @dataclass(frozen=True)
-class LocalContext:
-    game: Path
-    prefix: Path
-    ownership: dict
-
-
-@dataclass(frozen=True)
 class WriteFile(Action):
+    needs = (Resource.LOCAL_FILES,)
+
     destination: Path
     source: Optional[Path]
     content: Optional[dict]
@@ -129,6 +125,8 @@ class WriteFile(Action):
 
 @dataclass(frozen=True)
 class RemoveFile(Action):
+    needs = (Resource.LOCAL_FILES,)
+
     destination: Path
     expected_sha256: str
     forget_ownership: bool = True
