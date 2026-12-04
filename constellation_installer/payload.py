@@ -8,17 +8,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .safety import require
+from .exceptions import GameVersionRequired
+from .utils import require, sha
 
 CLIENT = Path("Data/SFSE/Plugins/ConstellationClient.dll")
-
-
-def sha(path):
-    with path.open('rb') as f:
-        h = hashlib.sha256()
-        for chunk in iter(lambda: f.read(1024*1024), b''):
-            h.update(chunk)
-    return h.hexdigest().upper()
 
 
 def payload(archive):
@@ -95,12 +88,12 @@ def make_archive(files):
 def release_version(archive, override):
     if override:
         require(bool(re.fullmatch(r'\d+\.\d+\.\d+', override)),
-                'Expected --game-version MAJOR.MINOR.BUILD')
+                'Expected a game version in MAJOR.MINOR.BUILD format')
         return override
     versions = set()
     for p in archive.glob('*.ps1'):
         text = p.read_text(encoding='utf-8-sig', errors='replace')
         versions.update(re.findall(r"\$ver\s+-eq\s+'(\d+\.\d+\.\d+)'", text))
-    require(len(versions) == 1,
-            'Cannot determine supported game version from Windows installer; supply --game-version')
+    if len(versions) != 1:
+        raise GameVersionRequired('Cannot determine supported game version from Windows installer')
     return versions.pop()
