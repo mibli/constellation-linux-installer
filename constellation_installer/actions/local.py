@@ -64,6 +64,7 @@ class WriteFile(Action):
             dst.is_relative_to(context.game) or dst.is_relative_to(context.prefix),
             f'Destination outside installation: {dst}'
         )
+        require(not dst.exists() or dst.is_file(), f'Not a regular file: {dst}')
         require(
             (sha(dst) if dst.exists() else None) == self.previous_sha256,
             f'File changed since planning: {dst}'
