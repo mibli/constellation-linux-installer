@@ -30,7 +30,7 @@ class BackupFiles(Action):
         for path in self.paths:
             yield str(path)
 
-    def check(self, context, *, confirmed=False):
+    def check(self, context):
         for path in self.paths:
             require(
                 path.is_file()
@@ -63,7 +63,7 @@ class SetSteamLaunchOptions(Action):
             yield 'Back up previous options before replacement'
         yield f'Proposed: {self.options}'
 
-    def check(self, context, *, confirmed=False):
+    def check(self, context):
         try:
             require(not steam.steam_running(), 'Steam started after the preview')
             require(steam.steam_config_snapshot(self.path) == self.snapshot,
