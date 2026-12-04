@@ -3,7 +3,6 @@
 import json
 import logging
 import shlex
-import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Tuple
@@ -16,7 +15,7 @@ from .actions import (
 )
 from .exceptions import SteamConfigurationRequired
 from .payload import CLIENT
-from .utils import confirm, require, sha
+from .utils import require, sha
 
 LOG = logging.getLogger('constellation')
 
