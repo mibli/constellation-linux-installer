@@ -18,7 +18,7 @@ from .common import (
     replacement_paths, inspect_steam
 )
 from .actions import (
-    ActionPlan, AlternativeAction, PrintManualLaunchOptions, SetSteamLaunchOptions,
+    ActionPlan, PrintManualLaunchOptions, SetSteamLaunchOptions,
     BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
     SetModEnabled, SetPluginEnabled, VerifyDeployment,
     VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership,
@@ -167,12 +167,10 @@ def make_plan(environment, decisions):
     automatic = environment.steam
     if decisions.configure_steam and automatic is not None:
         require(automatic.options == options, 'Launch options changed after preview')
-        actions.append(AlternativeAction((
-            SetSteamLaunchOptions(
-                automatic.path, automatic.snapshot, automatic.previous,
-                automatic.updated, automatic.options
-            ),
-        ), (manual,)))
+        actions.append(SetSteamLaunchOptions(
+            automatic.path, automatic.snapshot, automatic.previous,
+            automatic.updated, automatic.options
+        ))
     else:
         actions.append(manual)
     return ActionPlan(actions)
