@@ -2,11 +2,12 @@
 
 from dataclasses import dataclass, field
 import logging
+import zipfile
 from pathlib import Path
 from typing import Optional, Tuple
 
 from .. import backup, steam
-from .base import Action
+from .base import Action, AlternativeRequired
 from .context import Resource
 from ..utils import require
 
@@ -53,17 +54,24 @@ class SetSteamLaunchOptions(Action):
         return 'Configure offline Steam launch options'
 
     def check(self, context, *, confirmed=False):
-        require(not steam.steam_running(), 'Steam started after the preview')
-        require(steam.steam_config_snapshot(self.path) == self.snapshot,
-                'Steam config changed after the preview')
+        try:
+            require(not steam.steam_running(), 'Steam started after the preview')
+            require(steam.steam_config_snapshot(self.path) == self.snapshot,
+                    'Steam config changed after the preview')
+        except (OSError, ValueError) as exc:
+            raise AlternativeRequired(str(exc)) from exc
 
     def execute(self, context):
         if self.updated != self.snapshot[0]:
-            destination = backup.backup_configuration(
-                steam.launch_options_backup_data(self.path, self.previous, self.options),
-                'steam-launch-options.json',
-                'steam-launch-options'
-            )
+            try:
+                destination = backup.backup_configuration(
+                    steam.launch_options_backup_data(self.path, self.previous, self.options),
+                    'steam-launch-options.json',
+                    'steam-launch-options'
+                )
+            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                # The Steam configuration has not been mutated.
+                raise AlternativeRequired(f'Steam options backup failed: {exc}') from exc
             LOG.info(
                 "\n"
                 "Previous Steam launch options backed up to:\n"
@@ -71,4 +79,32 @@ class SetSteamLaunchOptions(Action):
                 "  Keep this private; launch arguments may contain sensitive values.\n",
                 destination
             )
+        # Revalidate after backup, before entering the mutation operation.
+        self.check(context)
         steam.apply_launch_options(self.path, self.snapshot, self.updated)
+        LOG.info('\nSteam launch options configured for account %s.\n',
+                 self.path.parent.parent.name)
+
+
+@dataclass(frozen=True)
+class PrintManualLaunchOptions(Action):
+    options: str = field(repr=False)
+
+    @property
+    def description(self):
+        return 'Print manual Steam launch options'
+
+    def execute(self, context):
+        LOG.info(
+            "\n"
+            "%s\n"
+            "ACTION REQUIRED — Steam launch options\n"
+            "\n"
+            "Steam > Starfield > Properties > Launch Options\n"
+            "Replace the existing options with:\n"
+            "\n"
+            "%s\n"
+            "\n"
+            "%s\n",
+            '=' * 64, self.options, '=' * 64
+        )
