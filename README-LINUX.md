@@ -22,32 +22,25 @@ Run from the extracted release root with Python 3.9 or later:
 python3 install-linux-rpc.py
 ```
 
-The interactive wizard previews actions before asking for confirmation. With
-no terminal, the default is prerequisite checking. For explicit checks:
+Installation is the default operation. The installer uses Amethyst when
+configured for the detected game and prefix, and targets its current profile.
+If Amethyst is unavailable, explicitly request standalone installation with
+`--manual-client`. Standalone plugin activation is manual.
 
-```bash
-python3 install-linux-rpc.py --check --amethyst
-python3 install-linux-rpc.py --check
-```
+Use `--check` for preflight only. Ambiguous game or prefix discovery prints
+the candidates and requires `--game` or `--prefix`; ambiguous mod identity
+requires `--mod-name`. Select a different profile in Amethyst itself.
 
-For a managed installation, use `--install --amethyst`; for a standalone
-installation, use `--install --manual-client`. Standalone plugin activation
-is manual. Use `--profile NAME` for a non-default Amethyst profile.
+The complete action plan is shown before confirmation. For noninteractive
+execution use `--yes`, and additionally `--destructive` for destructive
+operations. Replacement still requires explicit `--update`.
 
 ### Steam launch options
 
-If Steam is completely closed, the installation wizard offers an optional
-replacement of Starfield's launch options. For explicit CLI installations,
-opt in with `--set-steam-launch-options`, for example:
-
-```bash
-python3 install-linux-rpc.py --install --amethyst --set-steam-launch-options
-```
-
-If multiple Steam user configurations exist, select the numeric **userdata**
-account directory ID with `--steam-account ID` (and `--steam-root PATH` if
-needed). The installer only changes the `LaunchOptions` field in the existing
-Starfield application entry; other Steam settings are not reserialized.
+When Steam is closed, the installer attempts to configure launch options for
+the most recently logged-in account. Use `--manual-steam` to print instructions
+instead. If the account cannot be uniquely identified, no Steam configuration
+is edited. Only Starfield's existing `LaunchOptions` field is changed.
 
 Every actual replacement creates a private `steam-launch-options-*.zip`
 backup in `$XDG_STATE_HOME/constellation-installer/backups/` (default:
@@ -59,7 +52,7 @@ command is not rewritten or backed up again.
 
 Keep Steam closed until the installer finishes. If Steam is running, its
 account/configuration cannot be safely determined, the file changes after
-preview, or the backup/edit fails, installation continues and a separate
+preview, or the backup fails, installation continues and a separate
 **ACTION REQUIRED** block prints the command to copy into Steam > Starfield >
 Properties > Launch Options. No debugging interface or additional dependency
 is required. The installer never closes Steam automatically. The replacement
@@ -98,8 +91,8 @@ python3 install-linux-rpc.py --purge --dry-run
 
 Uninstallation includes `Constellation Launcher.exe`, its `.new` file and
 its `.bak-update` file in the dedicated launcher directory, even if changed
-by self-update or untracked. Only regular, single-hardlink files with no
-symlinked path components are eligible; their current hashes are checked again
+by self-update or untracked. Regular files accessed through symlinked parent directories and hardlinks
+are eligible; direct file symlinks are preserved; their current hashes are checked again
 before deletion. Other files retain ownership and checksum protections.
 Amethyst-managed client files are removed through Amethyst, not by direct
 filesystem deletion. The launcher directory is never recursively deleted.
@@ -116,7 +109,8 @@ an automatic replacement was used, read `original.value` in the corresponding
 installer does not automatically restore Steam options or edit them during
 uninstallation or purge.
 
-Optional backups are **private `.zip` archives** containing selected local
+Backups are enabled by default when eligible files exist; decline the backup
+prompt or pass `--no-backup` to skip them. Backups are **private `.zip` archives** containing selected local
 files under `prefix/` or `game/` with their original relative names, and a
 `backup-manifest.json` mapping original paths to archive paths and SHA-256
 checksums. ZIP contents are verified before publishing the archive. Backups
@@ -133,13 +127,13 @@ python3 install-linux-rpc.py --uninstall --adopt-existing --backup
 The default backup directory is
 `$XDG_STATE_HOME/constellation-installer/backups` (or
 `~/.local/state/constellation-installer/backups`). Use `--backup-dir PATH`
-with `--backup` to select another parent directory. Restore individual files
+to select another parent directory. Restore individual files
 manually after reviewing the manifest; there is no automatic restore command.
 
 ## Legacy launcher compatibility (advanced, optional)
 
 Current releases do not need this. The NCrypt backport is available solely
-through the explicit `--with-ncrypt` CLI flag, not as a wizard question.
+through the explicit `--with-ncrypt` CLI flag, not as an interactive question.
 A complete `linux-compat/` bundle containing the verified native-style
 Windows x64 DLL, patch and `SHA256SUMS` is required only for legacy installation
 or adoption of an untracked DLL. The default installation does not inspect
