@@ -22,7 +22,7 @@ from constellation_installer.amethyst import (
 )
 from constellation_installer.actions import plan_execute
 from constellation_installer.local_actions import (
-    LocalContext, RemoveFile, WriteFile, ownership, safe_file
+    LocalContext, RemoveFile, WriteFile, ownership, ownership_path, safe_file
 )
 from constellation_installer.managed_actions import (
     DeployProfile, ImportMod, ManagedContext, RemoveMod, RestoreDeployment,
