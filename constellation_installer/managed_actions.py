@@ -102,3 +102,51 @@ class DeployProfile(ManagedAction):
         context.rpc.deploy(
             self.scope, {'backup': False, 'root_folder_enabled': True}
         )
+
+
+@dataclass(frozen=True)
+class ImportMod(ManagedAction):
+    name: str
+    archive: Path
+    replace: bool = False
+
+    @property
+    def description(self):
+        operation = 'Replace' if self.replace else 'Import'
+        return f'{operation} mod {self.name} in profile {self.profile}'
+
+    def check(self, context, *, confirmed=False):
+        super().check(context, confirmed=confirmed)
+        require(self.archive.is_file(), f'Mod archive missing: {self.archive}')
+
+    def execute(self, context):
+        context.rpc.job('downloads.install.start', {
+            **self.scope,
+            'archive_path': str(self.archive),
+            'name': self.name,
+            'if_exists': 'replace' if self.replace else 'fail',
+            'installer_policy': 'reject',
+            'interactive': False
+        })
+
+
+@dataclass(frozen=True)
+class RemoveMod(ManagedAction):
+    name: str
+
+    @property
+    def description(self):
+        return f'Remove mod {self.name} from profile {self.profile}'
+
+    def execute(self, context):
+        context.rpc.job('mods.remove.start', {
+            **self.scope, 'mods': [self.name], 'confirm': True
+        })
+        remaining = context.rpc.list_mods(self.game, self.profile)
+        require(
+            not any(
+                row.get('kind') == 'mod' and row['name'] == self.name
+                for row in remaining
+            ),
+            'Amethyst still lists the removed mod; inspect its job history'
+        )
