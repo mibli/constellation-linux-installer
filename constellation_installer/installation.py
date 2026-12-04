@@ -7,16 +7,17 @@ import struct
 from pathlib import Path
 
 from .amethyst import (
-    Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
+    Amethyst, config_paths, manager_inventory, probe_lock
 )
 from .common import (
-    apply_common, backup_selection, common_plan, execute_backup,
+    backup_selection, common_plan,
     finish_steam_options, replacement_paths, steam_options_plan
 )
 from .actions import (
-    DeployProfile, ImportMod, ManagedContext, RestoreDeployment,
+    BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
     SetModEnabled, SetPluginEnabled, VerifyDeployment, VerifyDeploymentState,
-    VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership, plan_execute
+    VerifyLocalPlan, VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership,
+    plan_execute
 )
 from .payload import make_archive, staged_payload_matches
 from .prerequisites import dependency_check, dependency_paths
@@ -90,10 +91,15 @@ def standalone(a, archive, game, pfx, files, version):
     fresh_roots, fresh_mods = manager_inventory(game, a.amethyst_config)
     require((fresh_roots, fresh_mods) == (staging_roots, manager_mods),
             'Amethyst ownership changed; rerun checks')
-    with direct_manager_guard(staging_roots):
-        if a.backup and backup:
-            execute_backup(a, game, pfx, backup)
-        apply_common(plan, pfx, game)
+    context = ExecutionContext(
+        game, pfx, ownership(game, pfx), staging_roots=tuple(sorted(staging_roots))
+    )
+    actions = []
+    if a.backup and backup:
+        actions.append(BackupFiles(tuple(backup), a.backup_dir))
+    actions.extend(plan)
+    if not plan_execute(actions, context):
+        return 1
     LOG.info('\nACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.\n')
     finish_steam_options(a, launcher, steam_plan)
     return 0
@@ -242,14 +248,17 @@ def managed_installation(a, archive, game, pfx, files, version):
             return 1
         closed_processes()
         probe_lock(staging)
+        context = ExecutionContext(
+            game, pfx, ownership(game, pfx), rpc=rpc, staging=staging,
+            staging_roots=(staging,)
+        )
+        actions = []
         if a.backup and backup:
-            execute_backup(a, game, pfx, backup)
-        # Do not acquire or hold the lock during RPC. The manager owns it.
-        context = ManagedContext(rpc, staging)
-        actions = [
+            actions.append(BackupFiles(tuple(backup), a.backup_dir))
+        actions.append(
             VerifyDeploymentState(APP, a.profile, g.get('deploy_active'),
                                   g.get('last_deployed_profile'))
-        ]
+        )
         if g.get('deploy_active'):
             actions.append(RestoreDeployment(APP, g['last_deployed_profile']))
         if not same:
@@ -264,18 +273,12 @@ def managed_installation(a, archive, game, pfx, files, version):
             DeployProfile(APP, a.profile),
             VerifyDeployment(game, tuple(files), tuple(dependencies))
         ])
+        actions.append(VerifyLocalPlan(
+            archive, tuple(files), a.update, a.with_ncrypt, launcher, tuple(plan)
+        ))
+        actions.extend(plan)
         if not plan_execute(actions, context):
             return 1
-        # Recheck common files after RPC operations. No cross-system transaction is claimed.
-        fresh_launcher, fresh_plan = common_plan(
-            archive, game, pfx, files, a.update, a.with_ncrypt)
-        require(
-            fresh_launcher == launcher and fresh_plan == plan,
-            'Local installation plan changed during deployment; rerun preview'
-        )
-        closed_processes()
-        probe_lock(staging)
-        apply_common(plan, pfx, game)
         LOG.info(
             'Installation completed. Amethyst owns client deployment; use it for updates/removal.')
     finish_steam_options(a, launcher, steam_plan)
