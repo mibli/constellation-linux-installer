@@ -98,6 +98,12 @@ class SetSteamLaunchOptions(Action):
 
 @dataclass(frozen=True)
 class PrintManualLaunchOptions(Action):
+    """Expose the complete manual command without changing Steam.
+
+    >>> list(PrintManualLaunchOptions('launcher %command%').preview())
+    ['Print manual Steam launch options', 'launcher %command%']
+    """
+
     options: str = field(repr=False)
 
     @property
