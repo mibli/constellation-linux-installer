@@ -1,9 +1,10 @@
 """Public workflow action interface."""
 
 from .base import (
-    Action, ActionNotRequired, ConfirmationRequired, PrerequisiteNotMet, plan_execute
+    Action, ActionNotRequired, AlternativeAction, AlternativeRequired,
+    ConfirmationRequired, PrerequisiteNotMet, plan_execute
 )
-from .configuration import BackupFiles, SetSteamLaunchOptions
+from .configuration import BackupFiles, PrintManualLaunchOptions, SetSteamLaunchOptions
 from .context import ExecutionContext, Resource
 from .local import RemoveFile, WriteFile, ownership, ownership_path, safe_file
 from .managed import (
@@ -17,8 +18,8 @@ from .verification import (
 )
 
 __all__ = [
-    'Action', 'ActionNotRequired', 'ConfirmationRequired', 'PrerequisiteNotMet', 'plan_execute',
-    'BackupFiles', 'SetSteamLaunchOptions',
+    'Action', 'ActionNotRequired', 'AlternativeAction', 'AlternativeRequired', 'ConfirmationRequired', 'PrerequisiteNotMet', 'plan_execute',
+    'BackupFiles', 'PrintManualLaunchOptions', 'SetSteamLaunchOptions',
     'ExecutionContext', 'Resource', 'RemoveFile', 'WriteFile', 'ownership', 'ownership_path', 'safe_file',
     'DeployProfile', 'ImportMod', 'RemoveMod',
     'RestoreDeployment', 'SetModEnabled', 'SetPluginEnabled',
