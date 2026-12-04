@@ -129,7 +129,7 @@ def steam_running():
 
 
 def steam_config_path(steam_root=None):
-    """Use the most recently logged-in account, never an arbitrary userdata directory."""
+    """Use the sole known account or the uniquely marked most recent login."""
     home = Path.home()
     roots = [steam_root] if steam_root else [
         home/'.steam/steam', home/'.steam/root',
@@ -142,9 +142,15 @@ def steam_config_path(steam_root=None):
         login = root/'config/loginusers.vdf'
         if not login.is_file():
             continue
-        users = vdf(login).get('users', {})
-        current = [key for key, row in users.items()
-                   if isinstance(row, dict) and row.get('MostRecent') == '1']
+        users = next((value for key, value in vdf(login).items()
+                      if key.casefold() == 'users'), {})
+        accounts = {key: row for key, row in users.items()
+                    if isinstance(row, dict)}
+        current = list(accounts) if len(accounts) == 1 else [
+            key for key, row in accounts.items()
+            if any(k.casefold() == 'mostrecent' and v == '1'
+                   for k, v in row.items())
+        ]
         if len(current) != 1:
             continue
         steamid = current[0]
