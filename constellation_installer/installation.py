@@ -6,7 +6,6 @@ import shlex
 import struct
 from pathlib import Path
 
-from .actions import plan_execute
 from .amethyst import (
     Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
 )
@@ -14,10 +13,9 @@ from .common import (
     apply_common, backup_selection, common_plan, execute_backup,
     finish_steam_options, replacement_paths, steam_options_plan
 )
-from .local_actions import WriteFile, ownership
-from .managed_actions import (
+from .actions import (
     DeployProfile, ImportMod, ManagedContext, RestoreDeployment,
-    SetModEnabled, SetPluginEnabled
+    SetModEnabled, SetPluginEnabled, WriteFile, ownership, plan_execute
 )
 from .payload import make_archive, staged_payload_matches, verify_payload
 from .prerequisites import dependency_check, dependency_paths
