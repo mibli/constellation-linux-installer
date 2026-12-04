@@ -59,7 +59,7 @@ def steam_options_plan(a, launcher):
     if new == snapshot[0]:
         LOG.info('\nSteam launch options already match for account %s.\n',
                  path.parent.parent.name)
-        return (path, snapshot, old, new, options)
+        return SetSteamLaunchOptions(path, snapshot, old, new, options)
     LOG.info('\nOptional Steam launch options change — account %s',
              path.parent.parent.name)
     # Old options may contain private values; don't write them to diagnostics.
@@ -69,22 +69,20 @@ def steam_options_plan(a, launcher):
     if not a.set_steam_launch_options:
         if not sys.stdin.isatty() or not confirm("Replace Steam launch options automatically?", default=False):
             return None
-    return (path, snapshot, old, new, options)
+    return SetSteamLaunchOptions(path, snapshot, old, new, options)
 
 
 def finish_steam_options(a, launcher, plan):
     options = launch_options(launcher, a.with_ncrypt)
     if plan is not None:
-        path, snapshot, old, new, desired = plan
         try:
-            require(desired == options, 'Launch options changed after the preview')
-            action = SetSteamLaunchOptions(path, snapshot, old, new, options)
+            require(plan.options == options, 'Launch options changed after the preview')
             require(
-                plan_execute([action], None, lambda action, exc: False),
+                plan_execute([plan], None),
                 'Steam configuration interrupted'
             )
             LOG.info('\nSteam launch options configured for account %s.\n',
-                     path.parent.parent.name)
+                     plan.path.parent.parent.name)
             return
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
             LOG.warning('\nSteam configuration was not completed: %s\n', exc)
@@ -129,15 +127,16 @@ def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
             continue
         require(not dst.exists() or update,
                 f'Launcher differs: {dst}; use --update explicitly')
-        plan.append((dst, f, None, sha(dst) if dst.exists() else None))
-    plan.extend(compatibility.compatibility_plan(
+        plan.append(WriteFile(dst, f, None, sha(dst) if dst.exists() else None, 'launcher'))
+    for dst, source, content, expected in compatibility.compatibility_plan(
         archive, launcher, update, with_ncrypt,
         owned_files=ownership(game, pfx)['files'] if with_ncrypt else None
-    ))
+    ):
+        plan.append(WriteFile(dst, source, content, expected, 'launcher'))
     for f in shipped:
         dst = saves/f.name
         if not dst.exists():
-            plan.append((dst, f, None, sha(dst) if dst.exists() else None))
+            plan.append(WriteFile(dst, f, None, None))
         elif sha(dst) != sha(f):
             LOG.debug('Preserving existing save: %s', dst)
     for dst, data in ((config/'launcher-settings.json', settings), (config/'install-receipt.json', receipt)):
@@ -154,26 +153,19 @@ def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
             if norm(old) == norm(data):
                 continue
             require(update, 'Existing receipt differs; use --update explicitly')
-        plan.append((dst, None, data, sha(dst) if dst.exists() else None))
+        kind = 'receipt' if dst.name == 'install-receipt.json' else None
+        plan.append(WriteFile(dst, None, data, sha(dst) if dst.exists() else None, kind))
     return launcher, plan
 
 
-def apply_common(plan, pfx, game, manual=False):
+def apply_common(plan, pfx, game):
     context = LocalContext(game, pfx, ownership(game, pfx))
-    local = pfx/'drive_c/users/steamuser/AppData/Local'
-    actions = []
-    for dst, source, content, expected in plan:
-        kind = (
-            'client' if manual and dst.is_relative_to(game) else
-            'launcher' if dst.parent == local/'Programs/Constellation' else
-            'receipt' if dst == local/'Constellation/install-receipt.json' else
-            None
-        )
-        actions.append(WriteFile(dst, source, content, expected, kind))
-    require(
-        plan_execute(actions, context, lambda action, exc: False),
-        'Local installation interrupted'
-    )
+    require(plan_execute(plan, context), 'Local installation interrupted')
+
+
+def replacement_paths(plan):
+    """Return destinations that would replace existing files."""
+    return [action.destination for action in plan if action.previous_sha256 is not None]
 
 
 def backup_selection(a, pfx, paths):
@@ -194,6 +186,6 @@ def execute_backup(a, game, pfx, paths):
     action = BackupFiles(tuple(paths), a.backup_dir)
     context = LocalContext(game, pfx, {})
     require(
-        plan_execute([action], context, lambda action, exc: False),
+        plan_execute([action], context),
         'Backup interrupted'
     )
