@@ -179,21 +179,84 @@ class ManagedRemoval:
             deployed_profile=deployed
         )
 
-    def prepare_actions(self, plan):
-        """Translate the approved removal snapshot into ordered actions."""
-        profile = self.args.profile
-        actions = []
-        if plan.plugin_to_disable:
-            actions.append(SetPluginEnabled(APP, profile, plan.plugin_to_disable, False))
-        if plan.deployment_active:
-            actions.append(RestoreDeployment(APP, profile))
-        if plan.enabled:
-            actions.append(SetModEnabled(APP, profile, plan.name, False))
-        actions.append(RemoveMod(APP, profile, plan.name, plan.path))
-        if plan.deployment_active:
-            actions.append(DeployProfile(APP, profile))
-        actions.append(VerifyClientRemoved())
-        return actions
+def managed_actions(plan, profile):
+    actions = []
+    if plan.plugin_to_disable:
+        actions.append(SetPluginEnabled(APP, profile, plan.plugin_to_disable, False))
+    if plan.deployment_active:
+        actions.append(RestoreDeployment(APP, profile))
+    if plan.enabled:
+        actions.append(SetModEnabled(APP, profile, plan.name, False))
+    actions.append(RemoveMod(APP, profile, plan.name, plan.path))
+    if plan.deployment_active:
+        actions.append(DeployProfile(APP, profile))
+    actions.append(VerifyClientRemoved())
+    return actions
+
+
+@dataclass(frozen=True)
+class RemovalFile:
+    path: Path
+    digest: str
+    kind: str
+    owned_digest: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class RemovalEnvironment:
+    files: tuple = ()
+    managed: Optional[ManagedRemovalPlan] = None
+    manager_configured: bool = False
+
+
+@dataclass(frozen=True)
+class RemovalDecisions:
+    uninstall: bool = True
+    purge: bool = False
+    profile: str = 'Default'
+    backup: bool = False
+    backup_dir: Optional[Path] = None
+
+
+def make_plan(environment, decisions):
+    """Select and order removal actions from facts, without inspecting the host."""
+    from .common import BACKUP_TEMPLATE_SAVES, BACKUP_CHARACTER_DATA
+
+    local = []
+    for item in environment.files:
+        if not decisions.uninstall or item.kind in ('purge', 'template'):
+            continue
+        if item.kind == 'client' and (environment.manager_configured or environment.managed):
+            continue
+        if item.kind != 'lifecycle' and item.digest != item.owned_digest:
+            continue
+        local.append(RemoveFile(item.path, item.digest))
+    if decisions.purge:
+        selected = {action.destination for action in local}
+        for item in environment.files:
+            if item.kind not in ('purge', 'template') or item.path in selected:
+                continue
+            if item.kind == 'template' and (
+                not PURGE_TEMPLATE_SAVES or item.digest != item.owned_digest
+            ):
+                continue
+            if item.path.name == 'characters.json' and not PURGE_CHARACTER_DATA:
+                continue
+            local.append(RemoveFile(item.path, item.digest, forget_ownership=False))
+            selected.add(item.path)
+    actions = []
+    if decisions.backup:
+        paths = tuple(sorted({
+            action.destination for action in local
+            if (action.destination.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
+            and (action.destination.name != 'characters.json' or BACKUP_CHARACTER_DATA)
+        }))
+        if paths:
+            actions.append(BackupFiles(paths, decisions.backup_dir))
+    if decisions.uninstall and environment.managed:
+        actions.extend(managed_actions(environment.managed, decisions.profile))
+    actions.extend(local)
+    return ActionPlan(actions)
 
 
 # ---- Local ownership and removal planning ----
@@ -263,7 +326,7 @@ def adopt_existing_files(archive, game, entries, staging_roots, config, launcher
                     'Untracked NCrypt differs from bundle; preserving: %s', dst)
 
 
-def installed_removal_plan(game, pfx, data, manager, config, launcher, mutable_launcher):
+def inspect_installed_files(game, pfx, data, config, launcher, mutable_launcher):
     """Select only verified installed files and known launcher lifecycle files."""
     planned = []
     # Explicit uninstall authorizes the canonical launcher and its known
@@ -271,7 +334,7 @@ def installed_removal_plan(game, pfx, data, manager, config, launcher, mutable_l
     # Snapshot current hashes and revalidate before deletion.
     for dst in sorted(mutable_launcher):
         if safe_file(dst):
-            planned.append(RemoveFile(dst, sha(dst)))
+            planned.append(RemovalFile(dst, sha(dst), 'lifecycle'))
             LOG.debug('Selected launcher lifecycle file: %s', dst)
         elif dst.exists() or dst.is_symlink():
             LOG.warning(
@@ -281,30 +344,30 @@ def installed_removal_plan(game, pfx, data, manager, config, launcher, mutable_l
         if dst in mutable_launcher:
             continue
         kind = entry['kind']
-        allowed = (kind == 'client' and dst.is_relative_to(game/'Data') and not manager
+        allowed = (kind == 'client' and dst.is_relative_to(game/'Data')
                    or kind == 'launcher' and dst.parent == launcher.parent
                    or kind == 'receipt' and dst == config/'install-receipt.json')
-        if not allowed or not safe_file(dst) or sha(dst) != entry['sha256']:
+        if not allowed or not safe_file(dst):
             LOG.debug(
                 'KEEP (missing, modified, linked or manager-owned): %s', dst)
             continue
-        planned.append(RemoveFile(dst, entry['sha256']))
+        planned.append(RemovalFile(dst, sha(dst), kind, entry['sha256']))
     dll = launcher.parent/'ncrypt.dll'
-    if (dll.exists() or dll.is_symlink()) and not any(dll == action.destination for action in planned):
+    if (dll.exists() or dll.is_symlink()) and not any(dll == item.path and item.digest == item.owned_digest for item in planned):
         LOG.info('Preserving unverified/modified NCrypt DLL: %s', dll)
     if not ownership_path(pfx).exists():
         LOG.debug('No ownership manifest found.')
     return planned
 
 
-def purge_plan(archive, config, session, planned):
+def inspect_purge_files(archive, config, session):
     """Select allowlisted data and exact template-save matches."""
     extra = []
 
-    def add_extra(path):
+    def add_extra(path, kind='purge', expected=None):
         require(safe_file(path), f'Unsafe purge target: {path}')
-        if not any(action.destination == path for action in planned + extra):
-            extra.append(RemoveFile(path, sha(path), forget_ownership=False))
+        if not any(item.path == path for item in extra):
+            extra.append(RemovalFile(path, sha(path), kind, expected))
     # Allowlist only; unknown application files are retained for review.
     for name in ('launcher-settings.json', 'cst-launch.txt') + (('characters.json',) if PURGE_CHARACTER_DATA else ()):
         path = config/name
@@ -439,28 +502,26 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
             staging_roots, config, launcher, mutable_launcher
         )
 
-    planned = installed_removal_plan(
-        game, pfx, data, manager, config, launcher, mutable_launcher
+    installed = inspect_installed_files(
+        game, pfx, data, config, launcher, mutable_launcher
     ) if a.uninstall else []
-    extra = purge_plan(a.archive, config, session, planned) if a.purge else []
-    actions = planned + extra
-    selected = [action.destination for action in actions]
+    purge = inspect_purge_files(a.archive, config, session) if a.purge else []
+    environment = RemovalEnvironment(tuple(installed + purge), managed_plan, manager)
+    decisions = RemovalDecisions(a.uninstall, a.purge, a.profile, backup_dir=a.backup_dir)
+    changes = make_plan(environment, decisions)
+    selected = [action.destination for action in changes if isinstance(action, RemoveFile)]
     report_removal_policy(a, config, session, launcher, selected, managed_plan)
-    managed_actions = removal.prepare_actions(managed_plan) if managed_plan else []
-    changes = managed_actions + actions
     if not selected and not managed_plan:
         LOG.info('Nothing eligible for removal.')
         return 0
     if a.dry_run:
-        preview_plan(ActionPlan(changes))
+        preview_plan(changes)
         LOG.info('Preview only; no files or mods removed or backed up.')
         return 0
-    backup = prepare_removal_backup(a, pfx, selected)
-    execution = []
-    if a.backup and backup:
-        execution.append(BackupFiles(tuple(backup), a.backup_dir))
-    execution.extend(changes)
-    plan = ActionPlan(execution)
+    prepare_removal_backup(a, pfx, selected)
+    plan = make_plan(environment, RemovalDecisions(
+        a.uninstall, a.purge, a.profile, a.backup, a.backup_dir
+    ))
     preview_plan(plan)
     action = (
         'uninstallation and data purge' if a.uninstall and a.purge else
