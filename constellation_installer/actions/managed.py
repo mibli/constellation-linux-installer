@@ -29,6 +29,20 @@ class ManagedAction(Action):
 
 @dataclass(frozen=True)
 class SetModEnabled(ManagedAction):
+    """Skip an already satisfied activation state.
+
+    >>> from unittest.mock import Mock
+    >>> from types import SimpleNamespace
+    >>> rpc = Mock()
+    >>> rpc.list_mods.return_value = [{'kind': 'mod', 'name': 'client', 'enabled': True}]
+    >>> action = SetModEnabled('1716740', 'current', 'client', True)
+    >>> action.check(SimpleNamespace(rpc=rpc, staging=Path('/staging')))
+    Traceback (most recent call last):
+        ...
+    constellation_installer.actions.base.ActionNotRequired: Mod already has the desired activation state
+    >>> rpc.set_mods_enabled.assert_not_called()
+    """
+
     name: str
     enabled: bool
 
@@ -57,6 +71,19 @@ class SetModEnabled(ManagedAction):
 
 @dataclass(frozen=True)
 class SetPluginEnabled(ManagedAction):
+    """Send an explicit plugin activation state to the selected profile.
+
+    >>> from unittest.mock import Mock
+    >>> from types import SimpleNamespace
+    >>> rpc = Mock()
+    >>> action = SetPluginEnabled('1716740', 'current', 'ConstellationMP.esm', False)
+    >>> action.execute(SimpleNamespace(rpc=rpc))
+    >>> rpc.set_plugins_enabled.assert_called_once_with(
+    ...     {'game': '1716740', 'profile': 'current'},
+    ...     [{'name': 'ConstellationMP.esm', 'enabled': False}]
+    ... )
+    """
+
     name: str
     enabled: bool
 
@@ -73,6 +100,15 @@ class SetPluginEnabled(ManagedAction):
 
 @dataclass(frozen=True)
 class RestoreDeployment(ManagedAction):
+    """Restore the named deployment, not an implicitly selected profile.
+
+    >>> from unittest.mock import Mock
+    >>> from types import SimpleNamespace
+    >>> rpc = Mock()
+    >>> RestoreDeployment('1716740', 'previous').execute(SimpleNamespace(rpc=rpc))
+    >>> rpc.restore.assert_called_once_with({'game': '1716740', 'profile': 'previous'})
+    """
+
     @property
     def description(self):
         return f'Restore deployment of profile {self.profile}'
@@ -83,6 +119,18 @@ class RestoreDeployment(ManagedAction):
 
 @dataclass(frozen=True)
 class DeployProfile(ManagedAction):
+    """Deploy the specified profile using physical root-folder support.
+
+    >>> from unittest.mock import Mock
+    >>> from types import SimpleNamespace
+    >>> rpc = Mock()
+    >>> DeployProfile('1716740', 'current').execute(SimpleNamespace(rpc=rpc))
+    >>> rpc.deploy.assert_called_once_with(
+    ...     {'game': '1716740', 'profile': 'current'},
+    ...     {'backup': False, 'root_folder_enabled': True}
+    ... )
+    """
+
     @property
     def description(self):
         return f'Deploy profile {self.profile}'
