@@ -16,6 +16,28 @@ LOG = logging.getLogger('constellation')
 
 @dataclass(frozen=True)
 class BackupFiles(Action):
+    """Back up the explicitly selected paths, not their surrounding directories.
+
+    >>> from tempfile import TemporaryDirectory
+    >>> from .context import ExecutionContext
+    >>> with TemporaryDirectory() as directory:
+    ...     root = Path(directory)
+    ...     game = root/'game'
+    ...     game.mkdir()
+    ...     source = game/'client.dll'
+    ...     _ = source.write_bytes(b'client')
+    ...     _ = (game/'unrelated.dll').write_bytes(b'unrelated')
+    ...     action = BackupFiles((source,), root/'backups')
+    ...     context = ExecutionContext(game, root/'prefix', {})
+    ...     action.check(context)
+    ...     action.execute(context)
+    ...     with zipfile.ZipFile(next((root/'backups').glob('*.zip'))) as archive:
+    ...         print(sorted(archive.namelist()))
+    ...         print(archive.read('game/client.dll'))
+    ['backup-manifest.json', 'game/client.dll']
+    b'client'
+    """
+
     needs = (Resource.LOCAL_FILES,)
 
     paths: Tuple[Path, ...]
