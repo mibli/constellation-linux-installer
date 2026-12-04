@@ -5,12 +5,9 @@ import os
 import re
 from pathlib import Path
 
+from .utils import require
+
 LOG = logging.getLogger("constellation")
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def closed_processes():
