@@ -9,16 +9,14 @@ def parse_args(archive_root, version):
         description='Experimental Constellation installer using Amethyst protocol v1')
     parser.add_argument('--version', action='version',
                    version=f'Constellation Linux Installer v{version}')
-    parser.add_argument('--amethyst', action='store_true',
-                   help='Require Amethyst (otherwise detected automatically)')
     group = parser.add_mutually_exclusive_group()
-    group.add_argument('--check', action='store_true')
+    group.add_argument('--check', action='store_true', help='Alias for installation --dry-run')
     group.add_argument('--install', action='store_true')
     group.add_argument('--uninstall', action='store_true')
     parser.add_argument('--manual-client', action='store_true',
                    help='Standalone client installation; no Amethyst-owned Constellation files')
     parser.add_argument('--dry-run', action='store_true',
-                   help='Preview uninstall or purge without removing files')
+                   help='Preview the requested operation without executing it')
     parser.add_argument('--adopt-existing', action='store_true',
                    help='Uninstall: additionally include untracked files verified against available archive files')
     parser.add_argument('--log', type=Path,
@@ -26,7 +24,6 @@ def parse_args(archive_root, version):
     parser.add_argument('--steam-root', type=Path)
     parser.add_argument('--manual-steam', action='store_true',
                         help='Print Steam launch options instead of editing them')
-    parser.add_argument('--set-steam-launch-options', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--game', type=Path)
     parser.add_argument('--prefix', type=Path)
     parser.add_argument('--archive', type=Path,
@@ -59,18 +56,17 @@ def parse_args(archive_root, version):
                    help='With --yes, explicitly authorize replacement/removal/purge without prompts')
     parser.add_argument('--yes', action='store_true')
     parser.add_argument('--job-timeout', type=int, default=900)
-    return parser.parse_args()
-
-
-def select_action(args, version, confirm, require):
-    """Default to installation; no interactive mode-selection menu."""
-    if not (args.check or args.install or args.uninstall or args.purge):
+    args = parser.parse_args()
+    if args.check:
+        args.dry_run = True
+    if not (args.uninstall or args.purge):
         args.install = True
-    return True
+    return args
 
 
 def action_name(args):
     return (
+        'INSTALL PREVIEW' if args.install and args.dry_run else
         'INSTALL' if args.install else
         'UNINSTALL + PURGE' if args.uninstall and args.purge else
         'UNINSTALL' if args.uninstall else
@@ -80,16 +76,11 @@ def action_name(args):
 
 
 def validate_args(args, require):
-    require(not args.set_steam_launch_options or (args.install and not args.manual_steam),
-            '--set-steam-launch-options requires installation without --manual-steam')
     require(not args.purge or not (args.check or args.install),
             '--purge cannot be combined with --check or --install')
     require(not args.backup_dir or args.backup is not False, '--backup-dir conflicts with --no-backup')
     require(not args.destructive or args.yes,
             '--destructive requires --yes')
-    require(not (args.amethyst and args.manual_client), 'Choose one backend')
-    require(not args.dry_run or args.uninstall or args.purge,
-            '--dry-run requires --uninstall or --purge')
     require(not args.adopt_existing or args.uninstall,
             '--adopt-existing requires --uninstall')
     require(not args.with_ncrypt or not (args.uninstall or args.purge),
