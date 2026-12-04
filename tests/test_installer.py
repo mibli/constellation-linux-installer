@@ -18,6 +18,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location('installer', ROOT/'install-linux-rpc.py')
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
@@ -63,7 +64,7 @@ class InstallerTests(unittest.TestCase):
         (self.archive/'saves/template.sfs').write_bytes(b'save fixture')
 
     def test_default_plan_does_not_read_compatibility_bundle(self):
-        with mock.patch.object(installer, 'compatibility_payload', side_effect=AssertionError('unexpected legacy bundle read')):
+        with mock.patch.object(installer.compatibility, 'compatibility_payload', side_effect=AssertionError('unexpected legacy bundle read')):
             launcher, plan = installer.common_plan(self.archive, self.game, self.pfx, [], False)
         self.assertEqual(launcher, self.launcher)
         self.assertNotIn('ncrypt.dll', [dst.name for dst, *_ in plan])
@@ -157,8 +158,10 @@ class DeploymentTests(unittest.TestCase):
         base = Path(self.tmp.name)
         self.repo = base/'repo'
         self.repo.mkdir()
-        for f in ('deploy-overlay.sh', 'install-linux-rpc.py', 'README-LINUX.md'):
+        for f in ('deploy.sh', 'install-linux-rpc.py', 'README-LINUX.md'):
             shutil.copy2(ROOT/f, self.repo/f)
+        shutil.copytree(ROOT/'constellation_installer', self.repo/'constellation_installer',
+                        ignore=shutil.ignore_patterns('__pycache__'))
         self.target = base/'release with spaces'
         self.target.mkdir()
         (self.target/'install.ps1').write_text('original windows installer')
@@ -167,9 +170,9 @@ class DeploymentTests(unittest.TestCase):
             (self.target/folder/'original').write_bytes(b'original')
 
     def deploy(self, *args):
-        return subprocess.run(['bash', str(self.repo/'deploy-overlay.sh'), *args, str(self.target)], text=True, capture_output=True)
+        return subprocess.run(['bash', str(self.repo/'deploy.sh'), *args, str(self.target)], text=True, capture_output=True)
 
-    def test_default_overlay_copies_only_two_files_and_replaces_symlink(self):
+    def test_default_overlay_is_runnable_and_replaces_symlink(self):
         link = self.target/'install-linux-rpc.py'
         link.symlink_to(self.repo/'install-linux-rpc.py')
         original = (self.repo/'install-linux-rpc.py').read_bytes()
@@ -182,7 +185,9 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual((self.target/'install.ps1').read_text(), 'original windows installer')
         self.assertEqual((self.target/'game/original').read_bytes(), b'original')
         self.assertFalse((self.target/'linux-compat').exists())
-        self.assertEqual(set(p.name for p in self.target.iterdir()), {'game','launcher','saves','install.ps1','install-linux-rpc.py','README-LINUX.md'})
+        result = subprocess.run([sys.executable, str(link), '--version'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_invalid_archive_rejected_before_copy(self):
         (self.target/'install.ps1').unlink()
