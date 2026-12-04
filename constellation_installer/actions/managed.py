@@ -7,7 +7,7 @@ The workflow owns profile selection, ownership policy and plan authorization.
 from dataclasses import dataclass
 from pathlib import Path
 
-from .base import Action
+from .base import Action, ActionNotRequired
 from ..amethyst import Amethyst, probe_lock
 from ..safety import closed_processes
 from ..utils import require
@@ -50,6 +50,18 @@ class SetModEnabled(ManagedAction):
     def description(self):
         state = 'Enable' if self.enabled else 'Disable'
         return f'{state} mod {self.name} in profile {self.profile}'
+
+    def check(self, context, *, confirmed=False):
+        super().check(context, confirmed=confirmed)
+        matches = [
+            row for row in context.rpc.list_mods(self.game, self.profile)
+            if row.get('kind') == 'mod' and row['name'] == self.name
+        ]
+        require(len(matches) == 1, f'Mod missing or ambiguous: {self.name}')
+        enabled = matches[0].get('enabled')
+        require(isinstance(enabled, bool), f'Unknown mod activation state: {self.name}')
+        if enabled == self.enabled:
+            raise ActionNotRequired('Mod already has the desired activation state')
 
     def execute(self, context):
         context.rpc.set_mods_enabled(
