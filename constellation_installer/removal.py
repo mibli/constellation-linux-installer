@@ -7,7 +7,6 @@ import shlex
 from contextlib import ExitStack
 from pathlib import Path
 
-from .actions import plan_execute
 from .amethyst import (
     Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
 )
@@ -15,10 +14,10 @@ from .common import (
     PURGE_CHARACTER_DATA, PURGE_TEMPLATE_SAVES, backup_selection, execute_backup
 )
 from .compatibility import compatibility_payload
-from .local_actions import LocalContext, RemoveFile, ownership, ownership_path, safe_file
-from .managed_actions import (
+from .actions import (
     DeployProfile, ManagedContext, RemoveMod, RestoreDeployment,
-    SetModEnabled, SetPluginEnabled
+    SetModEnabled, SetPluginEnabled, LocalContext, RemoveFile, ownership,
+    ownership_path, plan_execute, safe_file
 )
 from .payload import CLIENT, payload
 from .safety import closed_processes
