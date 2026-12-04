@@ -63,7 +63,12 @@ def inspect_steam(a, launcher):
 
 
 def backup_paths(paths):
-    """Filter known affected files according to the shared backup policy."""
+    """Filter known affected files according to the shared backup policy.
+
+    >>> paths = [Path('launcher.exe'), Path('template.sfs'), Path('characters.json')]
+    >>> [str(path) for path in backup_paths(paths + paths)]
+    ['launcher.exe']
+    """
     return tuple(sorted({
         path for path in paths
         if (path.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
