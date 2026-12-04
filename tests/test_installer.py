@@ -67,7 +67,7 @@ class InstallerTests(unittest.TestCase):
         with mock.patch.object(installer.compatibility, 'compatibility_payload', side_effect=AssertionError('unexpected legacy bundle read')):
             launcher, plan = installer.common_plan(self.archive, self.game, self.pfx, [], False)
         self.assertEqual(launcher, self.launcher)
-        self.assertNotIn('ncrypt.dll', [dst.name for dst, *_ in plan])
+        self.assertNotIn('ncrypt.dll', [action.destination.name for action in plan])
         self.assertNotIn('WINEDLLOVERRIDES', installer.launch_options(launcher))
         self.assertIn('%command%', installer.launch_options(launcher))
 
