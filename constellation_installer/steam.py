@@ -128,25 +128,36 @@ def steam_running():
     return False
 
 
-def steam_config_path(steam_root=None, steam_account=None):
+def steam_config_path(steam_root=None):
+    """Use the most recently logged-in account, never an arbitrary userdata directory."""
     home = Path.home()
-    roots = [steam_root] if steam_root else [home/'.steam/steam', home/'.steam/root',
-                                                 Path(os.environ.get('XDG_DATA_HOME', str(
-                                                     home/'.local/share')))/'Steam',
-                                                 home/'.var/app/com.valvesoftware.Steam/data/Steam',
-                                                 home/'.var/app/com.valvesoftware.Steam/.local/share/Steam']
+    roots = [steam_root] if steam_root else [
+        home/'.steam/steam', home/'.steam/root',
+        Path(os.environ.get('XDG_DATA_HOME', str(home/'.local/share')))/'Steam',
+        home/'.var/app/com.valvesoftware.Steam/data/Steam',
+        home/'.var/app/com.valvesoftware.Steam/.local/share/Steam'
+    ]
     paths = set()
     for root in {p.expanduser().resolve() for p in roots}:
-        for path in (root/'userdata').glob('*/config/localconfig.vdf'):
-            account = path.parent.parent.name
-            if not account.isascii() or not account.isdecimal() or account == '0':
-                continue
-            if steam_account and account != steam_account:
-                continue
-            if path.is_file():
-                paths.add(path)
+        login = root/'config/loginusers.vdf'
+        if not login.is_file():
+            continue
+        users = vdf(login).get('users', {})
+        current = [key for key, row in users.items()
+                   if isinstance(row, dict) and row.get('MostRecent') == '1']
+        if len(current) != 1:
+            continue
+        steamid = current[0]
+        if not steamid.isascii() or not steamid.isdecimal():
+            continue
+        account = int(steamid) - 76561197960265728
+        if not 0 < account < 2**32:
+            continue
+        path = root/'userdata'/str(account)/'config/localconfig.vdf'
+        if path.is_file():
+            paths.add(path)
     if len(paths) != 1:
-        raise SteamConfigurationRequired('Cannot uniquely select Steam user config')
+        raise SteamConfigurationRequired('Cannot uniquely determine current Steam account')
     return paths.pop()
 
 
@@ -250,7 +261,7 @@ def discover_installation(steam_root=None, game_override=None, prefix_override=N
         None
     )
     if game is None or not (game/'Starfield.exe').is_file():
-        raise GameSelectionRequired(f'Cannot uniquely discover Starfield: {list(games)}')
+        raise GameSelectionRequired('Cannot uniquely discover Starfield: ' + ', '.join(map(str, sorted(games))))
     LOG.debug('Selected Starfield path (%s): %s',
               'explicit path' if game_override else 'Steam app manifest', game)
     preferred = games.get(game, game.parent.parent.parent)
@@ -269,7 +280,7 @@ def discover_installation(steam_root=None, game_override=None, prefix_override=N
         None
     )
     if pfx is None or not (pfx/'system.reg').is_file():
-        raise PrefixSelectionRequired('Cannot uniquely discover initialized Proton prefix')
+        raise PrefixSelectionRequired('Cannot uniquely discover initialized Proton prefix: ' + ', '.join(map(str, candidates)))
     LOG.debug('Selected Proton prefix (%s): %s',
               'explicit path' if prefix_override else 'Steam library compatdata with system.reg', pfx)
     return game, pfx
