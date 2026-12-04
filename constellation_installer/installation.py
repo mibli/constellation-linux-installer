@@ -5,16 +5,20 @@ import re
 import shlex
 import struct
 from pathlib import Path
+from dataclasses import dataclass, replace as dataclass_replace
+from typing import Optional, Tuple
 
 from .amethyst import (
     Amethyst, config_paths, manager_inventory, probe_lock
 )
 from .common import (
-    backup_selection, common_plan,
-    replacement_paths, steam_configuration_action, steam_options_plan
+    FileObservation, LocalEnvironment, inspect_local, local_actions, observe_file,
+    backup_selection, launch_options,
+    replacement_paths, steam_options_plan
 )
 from .actions import (
-    ActionPlan, BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
+    ActionPlan, AlternativeAction, PrintManualLaunchOptions, SetSteamLaunchOptions,
+    BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
     SetModEnabled, SetPluginEnabled, VerifyDeployment,
     VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership,
     plan_execute
@@ -42,28 +46,136 @@ def verify_standalone_version(game, version):
             f'Game version mismatch: {versions}; expected {version}')
 
 
-def standalone_client_plan(game, pfx, files, update, staging_roots):
-    client = []
+@dataclass(frozen=True)
+class ManagedEnvironment:
+    name: str
+    installed: bool
+    matches: bool
+    deployment_active: bool
+    deployed_profile: Optional[str]
+    shared_profiles: Tuple[str, ...] = ()
+    inspect_requirements: bool = False
+
+
+@dataclass(frozen=True)
+class InstallationEnvironment:
+    game: Path
+    local: LocalEnvironment
+    payload: tuple = ()
+    dependencies: tuple = ()
+    client_files: Tuple[FileObservation, ...] = ()
+    obsolete_client_files: Tuple[str, ...] = ()
+    manager_configured: bool = False
+    managed: Optional[ManagedEnvironment] = None
+    steam: Optional[SetSteamLaunchOptions] = None
+
+
+@dataclass(frozen=True)
+class InstallationDecisions:
+    profile: str = 'Default'
+    update: bool = False
+    with_ncrypt: bool = False
+    allow_shared_update: bool = False
+    backup: bool = False
+    backup_dir: Optional[Path] = None
+    configure_steam: bool = False
+    install: bool = True
+
+
+def inspect_standalone_client(game, pfx, files):
     expected_paths = {str(game/rel) for _, rel, _ in files}
     old = ownership(game, pfx)['files']
-    obsolete = [path for path, entry in old.items() if entry['kind'] ==
-                'client' and path not in expected_paths and Path(path).exists()]
-    require(not obsolete, 'Previous release has obsolete client files; uninstall first: '+', '.join(obsolete))
+    obsolete = tuple(path for path, entry in old.items()
+                     if entry['kind'] == 'client' and path not in expected_paths
+                     and Path(path).exists())
+    observed = []
     for source, rel, digest in files:
-        dst = game/rel
-        if staging_roots:
-            require(not dst.is_symlink() and (not dst.exists() or dst.stat().st_nlink == 1),
-                    f'Linked client file: {dst}; restore/remove managed files first')
-        if dst.exists() and staging_roots:
-            entry = old.get(str(dst), {})
-            require(entry.get('kind') == 'client' and entry.get('sha256') == sha(
-                dst), f'Untracked client file with Amethyst configured: {dst}; remove or inspect it manually first')
-        if dst.exists() and sha(dst) == digest:
+        item = observe_file(game/rel, source, 'client', digest)
+        entry = old.get(str(item.destination), {})
+        observed.append(dataclass_replace(
+            item, owned=entry.get('kind') == 'client'
+            and entry.get('sha256') == item.installed_digest
+        ))
+    return tuple(observed), obsolete
+
+
+def standalone_client_actions(environment, decisions):
+    require(not environment.obsolete_client_files,
+            'Previous release has obsolete client files; uninstall first: '
+            + ', '.join(environment.obsolete_client_files))
+    actions = []
+    for item in environment.client_files:
+        exists = item.installed_digest is not None
+        if environment.manager_configured:
+            require(not item.linked, f'Linked client file: {item.destination}')
+            require(not exists or item.owned,
+                    f'Untracked client file with Amethyst configured: {item.destination}')
+        if item.matches:
             continue
-        require(not dst.exists() or update,
-                f'Existing client conflict: {dst}; use --update only for standalone files')
-        client.append(WriteFile(dst, source, None, sha(dst) if dst.exists() else None, 'client'))
-    return client
+        require(not exists or decisions.update,
+                f'Existing client conflict: {item.destination}; use --update only for standalone files')
+        actions.append(WriteFile(
+            item.destination, item.source, None, item.installed_digest, 'client'
+        ))
+    return actions
+
+
+def make_plan(environment, decisions):
+    """Build the complete action sequence from observations and user decisions."""
+    local = local_actions(environment.local, decisions.update, decisions.with_ncrypt)
+    if environment.managed is None:
+        client = standalone_client_actions(environment, decisions)
+        replacements = replacement_paths(client + local)
+    else:
+        managed = environment.managed
+        require(not managed.installed or managed.matches or decisions.update,
+                'Existing mod differs; use --update for explicit replacement')
+        if not managed.installed:
+            require(not managed.shared_profiles,
+                    f'Mod name exists in other profiles {managed.shared_profiles}')
+        if not managed.matches:
+            require(not managed.shared_profiles or decisions.allow_shared_update,
+                    'Replacement may affect other profiles; explicit --allow-shared-update required')
+        client = managed_client_actions(
+            decisions.profile,
+            {'deploy_active': managed.deployment_active,
+             'last_deployed_profile': managed.deployed_profile},
+            managed.name, managed.matches, managed.installed and not managed.matches,
+            environment.payload, environment.dependencies,
+            {'mods.requirements.get'} if managed.inspect_requirements else set(),
+            environment.game
+        )
+        replacements = replacement_paths(local)
+    actions = []
+    if decisions.install and decisions.backup and replacements:
+        from .common import BACKUP_TEMPLATE_SAVES, BACKUP_CHARACTER_DATA
+        paths = tuple(sorted({
+            path for path in replacements
+            if (path.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
+            and (path.name != 'characters.json' or BACKUP_CHARACTER_DATA)
+        }))
+        if paths:
+            actions.append(BackupFiles(paths, decisions.backup_dir))
+    actions.extend(client)
+    actions.extend(local)
+    if decisions.install:
+        options = launch_options(environment.local.launcher, decisions.with_ncrypt)
+        manual = PrintManualLaunchOptions(options)
+        automatic = environment.steam
+        if decisions.configure_steam and automatic is not None:
+            require(automatic.options == options, 'Launch options changed after preview')
+            actions.append(AlternativeAction((automatic,), (manual,)))
+        else:
+            actions.append(manual)
+    return ActionPlan(actions)
+
+
+def installation_decisions(a):
+    return InstallationDecisions(
+        profile=a.profile, update=a.update, with_ncrypt=a.with_ncrypt,
+        allow_shared_update=a.allow_shared_update, backup=a.backup,
+        backup_dir=a.backup_dir, install=a.install
+    )
 
 
 # ---- Shared installation authorization ----
@@ -219,23 +331,25 @@ def standalone(a, archive, game, pfx, files, version):
                     "these files. Amethyst integration is recommended for regular use.")
     verify_standalone_version(game, version)
     dependency_check(game, pfx, version)
-    launcher, plan = common_plan(
-        archive, game, pfx, files, a.update, a.with_ncrypt)
-    client = standalone_client_plan(game, pfx, files, a.update, staging_roots)
-    plan = client+plan
+    local = inspect_local(archive, game, pfx, files, a.with_ncrypt)
+    client_files, obsolete = inspect_standalone_client(game, pfx, files)
+    environment = InstallationEnvironment(
+        game, local, client_files=client_files, obsolete_client_files=obsolete,
+        manager_configured=bool(staging_roots)
+    )
+    decisions = installation_decisions(a)
+    plan = make_plan(environment, dataclass_replace(decisions, install=False))
     if not a.install:
-        preview_plan(ActionPlan(plan))
+        preview_plan(plan)
         LOG.info('\nPreflight passed. No installation changes made.')
         return 0
     require(a.manual_client, 'Standalone installation requires --manual-client')
-    steam_action = steam_configuration_action(a, launcher, steam_options_plan(a, launcher))
-    backup = prepare_install_backup(a, pfx, plan)
-    actions = []
-    if a.backup and backup:
-        actions.append(BackupFiles(tuple(backup), a.backup_dir))
-    actions.extend(plan)
-    actions.append(steam_action)
-    execution = ActionPlan(actions)
+    automatic = steam_options_plan(a, local.launcher)
+    prepare_install_backup(a, pfx, plan)
+    execution = make_plan(
+        dataclass_replace(environment, steam=automatic),
+        dataclass_replace(decisions, backup=a.backup, configure_steam=automatic is not None)
+    )
     preview_plan(execution)
     if not confirm_overridable(a, 'Do you want to continue with manual installation?',
                                destructive=(bool(staging_roots) or bool(replacement_paths(plan)))):
@@ -254,8 +368,7 @@ def standalone(a, archive, game, pfx, files, version):
 def managed_installation(a, archive, game, pfx, files, version):
     staging = managed_staging(a, game, pfx)
     dependencies = [rel for _, rel in dependency_paths(version)]
-    launcher, plan = common_plan(
-        archive, game, pfx, files, a.update, a.with_ncrypt)
+    local = inspect_local(archive, game, pfx, files, a.with_ncrypt)
     command = shlex.split(a.amethyst_cli)
     require(bool(command), 'Empty CLI command')
     with Amethyst(command, job_timeout=a.job_timeout) as rpc:
@@ -280,29 +393,34 @@ def managed_installation(a, archive, game, pfx, files, version):
             report = rpc.call('mods.requirements.get', {
                               'game': APP, 'profile': base, 'mods': [name]})
             requirement_summary(report)
-        client_actions = managed_client_actions(
-            a.profile, g, name, same, replace, files, dependencies, catalogue, game
+        environment = InstallationEnvironment(
+            game, local, tuple(files), tuple(dependencies),
+            managed=ManagedEnvironment(
+                name, bool(selected), same, bool(g.get('deploy_active')),
+                g.get('last_deployed_profile'), tuple(affected),
+                'mods.requirements.get' in catalogue
+            )
         )
-        client_actions.extend(plan)
+        decisions = installation_decisions(a)
+        plan = make_plan(environment, dataclass_replace(decisions, install=False))
         if not a.install:
-            preview_plan(ActionPlan(client_actions))
+            preview_plan(plan)
             LOG.info('\nPreflight passed. No installation changes made.')
             LOG.debug('Amethyst may maintain its own job history.')
             return 0
-        steam_action = steam_configuration_action(a, launcher, steam_options_plan(a, launcher))
-        if replace or bool(replacement_paths(plan)):
+        automatic = steam_options_plan(a, local.launcher)
+        local_plan = local_actions(local, a.update, a.with_ncrypt)
+        if replace or bool(replacement_paths(local_plan)):
             LOG.warning(
                 'Replacement is permanent. Amethyst mods are not included in the installer backup.')
-        backup = prepare_install_backup(a, pfx, plan)
-        actions = []
-        if a.backup and backup:
-            actions.append(BackupFiles(tuple(backup), a.backup_dir))
-        actions.extend(client_actions)
-        actions.append(steam_action)
-        execution = ActionPlan(actions)
+        prepare_install_backup(a, pfx, local_plan)
+        execution = make_plan(
+            dataclass_replace(environment, steam=automatic),
+            dataclass_replace(decisions, backup=a.backup, configure_steam=automatic is not None)
+        )
         preview_plan(execution)
         if not confirm_overridable(a, 'Do you want to continue with the listed installation changes?',
-                                   destructive=(replace or bool(replacement_paths(plan)))):
+                                   destructive=(replace or bool(replacement_paths(local_plan)))):
             LOG.info('Cancelled. No installation changes made.')
             return 1
         closed_processes()
