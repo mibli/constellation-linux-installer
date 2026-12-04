@@ -30,7 +30,7 @@ BACKUP_TEMPLATE_SAVES = False
 PURGE_TEMPLATE_SAVES = True
 BACKUP_CHARACTER_DATA = False
 PURGE_CHARACTER_DATA = False
-INSTALLER_VERSION = '12'
+INSTALLER_VERSION = '13'
 APP = '1716740'
 CLIENT = Path('Data/SFSE/Plugins/ConstellationClient.dll')
 # Release-independent dependency definition; Nexus identifiers are useful for
@@ -455,8 +455,7 @@ def compatibility_payload(archive):
     manifest = root/'SHA256SUMS'
     require(all(p.is_file() and not p.is_symlink() and p.resolve() == p
                 for p in (dll, patch, manifest)),
-            'Incomplete linux-compat bundle (DLL, patch, SHA256SUMS required); '
-            'use --skip-ncrypt only with independently verified native Proton support')
+            'Incomplete optional linux-compat bundle (DLL, patch, SHA256SUMS required)')
     entries = {}
     for line in manifest.read_text(encoding='ascii').splitlines():
         m = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](ncrypt\.dll|ncrypt-p256-backport\.patch)', line)
@@ -479,16 +478,15 @@ def compatibility_payload(archive):
     return archive/'linux-compat/ncrypt.dll'
 
 
-def compatibility_plan(archive, game, pfx, launcher, update, skip):
+def compatibility_plan(archive, game, pfx, launcher, update, with_ncrypt=False):
     dst = launcher.parent/'ncrypt.dll'
     if launcher.parent.is_dir():
         require(not any(p.name.casefold() == 'ncrypt.dll' and p.name != 'ncrypt.dll'
                         for p in launcher.parent.iterdir()),
                 'Case-variant ncrypt.dll exists; resolve manually')
-    if skip:
+    if not with_ncrypt:
         require(not dst.exists() and not dst.is_symlink(),
-                'Existing application-local ncrypt.dll: remove or uninstall it before --skip-ncrypt')
-        LOG.info('  [SKIP] NCrypt backport; native Proton support must be verified independently.')
+                'Existing application-local ncrypt.dll: uninstall/adopt it or remove it manually before normal installation')
         return []
     dll = compatibility_payload(archive)
     require(not dst.is_symlink() and dst.resolve() == dst, f'Unsafe NCrypt destination: {dst}')
@@ -508,35 +506,17 @@ def compatibility_plan(archive, game, pfx, launcher, update, skip):
     return [(dst, dll, None, old)]
 
 
-def powershell_check(pfx):
-    drive = pfx/'drive_c'
-    wrapper = drive/'windows/system32/WindowsPowerShell/v1.0/powershell.exe'
-    runtime = drive/'Program Files/PowerShell/7/pwsh.exe'
-    profile = runtime.parent/'profile.ps1'
-    reg = pfx/'user.reg'
-    registered = reg.is_file() and bool(re.search(
-        r'^"\*?powershell\.exe"="native"\s*$', reg.read_text(errors='replace'), re.M | re.I))
-    present = (wrapper.is_file() and b'Wine builtin DLL' not in wrapper.read_bytes()
-               and runtime.is_file() and profile.is_file() and registered)
-    LOG.info('  [%s] PowerShell self-update support (file/registry check only)', 'OK' if present else 'WARN')
-    if not present:
-        LOG.info('       Install manually for automatic launcher updates:')
-        LOG.info('       protontricks %s --unattended powershell', APP)
-        LOG.info('       Use the same Steam library/prefix selected by this installer.')
-    return present
-
-
-def launch_options(launcher, skip):
+def launch_options(launcher, with_ncrypt=False):
     code = ('args=("$@"); for i in "${!args[@]}"; do if [[ "${args[$i]}" == *Starfield.exe ]]; then '
             'args[$i]='+shlex.quote(str(launcher))+'; exec "${args[@]}"; fi; done; '
             'echo "Starfield executable not found in Steam command" >&2; exit 1')
-    override = '' if skip else 'WINEDLLOVERRIDES="ncrypt=n" '
+    override = 'WINEDLLOVERRIDES="ncrypt=n" ' if with_ncrypt else ''
     return override+'env -u DOTNET_ROOT -u DOTNET_BUNDLE_EXTRACT_BASE_DIR bash -c '+shlex.quote(code)+' -- %command%'
 
 
 # ---- Local launcher, saves and ownership manifest ----
 
-def common_plan(archive, game, pfx, files, update, skip_ncrypt=False):
+def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
     user = pfx/'drive_c/users/steamuser'
     local = user/'AppData/Local'
     config = local/'Constellation'
@@ -558,7 +538,7 @@ def common_plan(archive, game, pfx, files, update, skip_ncrypt=False):
             continue
         require(not dst.exists() or update, f'Launcher differs: {dst}; use --update explicitly')
         plan.append((dst, f, None, sha(dst) if dst.exists() else None))
-    plan.extend(compatibility_plan(archive, game, pfx, launcher, update, skip_ncrypt))
+    plan.extend(compatibility_plan(archive, game, pfx, launcher, update, with_ncrypt))
     for f in shipped:
         dst = saves/f.name
         if not dst.exists():
@@ -965,7 +945,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
             LOG.info('Installed launcher, client and installation receipt are preserved.')
     LOG.info('Dependencies, unrelated saves and other Amethyst mods are preserved.')
     if a.uninstall:
-        LOG.info('Remove Steam launch options manually. Shared PowerShell installation is retained.')
+        LOG.info('Remove Steam launch options manually. Shared prefix dependencies are retained.')
         if managed_plan:
             name, path, enabled, plugin, active, _ = managed_plan
             LOG.info('\nAmethyst — profile: %s', a.profile)
@@ -1043,36 +1023,61 @@ def backup_selection(a, pfx, paths):
 
 
 def backup_files(a, game, pfx, paths):
-    # Opt-in, private copy. No manager databases, credentials from other apps,
-    # or unrelated saves. Backup may include Constellation login credentials.
+    # Opt-in, private ZIP. No manager databases, unrelated saves or credentials
+    # from other apps. May include Constellation login credentials.
     root = (a.backup_dir or Path(os.environ.get('XDG_STATE_HOME', str(Path.home()/'.local/state')))/'constellation-installer/backups').expanduser().resolve()
     paths = backup_selection(a, pfx, paths)
     root.mkdir(parents=True, exist_ok=True)
-    dest = Path(tempfile.mkdtemp(prefix='constellation-', dir=root))
-    os.chmod(dest, 0o700)
     manifest = []
-    for path in sorted(set(paths)):
-        if not path.exists():
-            continue
-        if path.suffix.casefold() == '.sfs' and not BACKUP_TEMPLATE_SAVES:
-            continue
-        if path.name == 'characters.json' and not BACKUP_CHARACTER_DATA:
-            continue
-        require(path.resolve() == path and path.is_file() and not path.is_symlink(), f'Unsafe backup source: {path}')
-        if path.is_relative_to(pfx):
-            rel = Path('prefix')/path.relative_to(pfx)
-        elif path.is_relative_to(game):
-            rel = Path('game')/path.relative_to(game)
-        else:
-            raise ValueError(f'Backup source outside installation: {path}')
-        target = dest/rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open('xb') as out, path.open('rb') as inp:
-            shutil.copyfileobj(inp, out)
-        os.chmod(target, 0o600)
-        require(sha(target) == sha(path), f'Backup verification failed: {path}')
-        manifest.append({'source':str(path), 'backup':str(rel), 'sha256':sha(target)})
-    atomic_json(dest/'backup-manifest.json', {'files':manifest})
+    # Keep incomplete archives private and unpublished; verify their contents
+    # before atomically publishing a uniquely named .zip in the same directory.
+    with tempfile.NamedTemporaryFile(prefix='.constellation-', suffix='.tmp', dir=root, delete=False) as f:
+        temp = Path(f.name)
+    dest = root/(temp.name[1:-4]+'.zip')
+    try:
+        with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+            for path in paths:
+                require(path.resolve() == path and path.is_file() and not path.is_symlink(), f'Unsafe backup source: {path}')
+                if path.is_relative_to(pfx):
+                    rel = Path('prefix')/path.relative_to(pfx)
+                elif path.is_relative_to(game):
+                    rel = Path('game')/path.relative_to(game)
+                else:
+                    raise ValueError(f'Backup source outside installation: {path}')
+                name = rel.as_posix()
+                expected = sha(path)
+                info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
+                info.create_system = 3  # Unix file permissions
+                info.external_attr = 0o100600 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                digest = hashlib.sha256()
+                with path.open('rb') as inp, z.open(info, 'w', force_zip64=True) as out:
+                    for chunk in iter(lambda: inp.read(1024*1024), b''):
+                        digest.update(chunk)
+                        out.write(chunk)
+                require(digest.hexdigest().upper() == expected and sha(path) == expected, f'Backup source changed: {path}')
+                manifest.append({'source':str(path), 'backup':name, 'sha256':expected})
+            info = zipfile.ZipInfo('backup-manifest.json')
+            info.create_system = 3
+            info.external_attr = 0o100600 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, (json.dumps({'files':manifest}, indent=2)+'\n').encode())
+        with zipfile.ZipFile(temp) as z:
+            require(len(z.namelist()) == len(manifest)+1 and set(z.namelist()) == {e['backup'] for e in manifest}|{'backup-manifest.json'}, 'Unexpected backup archive contents')
+            require(json.loads(z.read('backup-manifest.json')) == {'files':manifest}, 'Backup manifest verification failed')
+            for entry in manifest:
+                digest = hashlib.sha256()
+                with z.open(entry['backup']) as f:
+                    for chunk in iter(lambda: f.read(1024*1024), b''):
+                        digest.update(chunk)
+                require(digest.hexdigest().upper() == entry['sha256'], f'Backup verification failed: {entry["backup"]}')
+        os.chmod(temp, 0o600)
+        with temp.open('rb') as f:
+            os.fsync(f.fileno())
+        require(not dest.exists() and not dest.is_symlink(), f'Backup destination exists: {dest}')
+        os.replace(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
     LOG.info('Backup complete: %s (may contain login credentials; do not share)', dest)
     return dest
 
@@ -1179,7 +1184,7 @@ def standalone(a, archive, game, pfx, files, version):
             versions.add(f'{ms>>16}.{ms&65535}.{ls>>16}')
     require(version in versions, f'Game version mismatch: {versions}; expected {version}')
     dependency_check(game, pfx, version)
-    launcher, plan = common_plan(archive, game, pfx, files, a.update, a.skip_ncrypt)
+    launcher, plan = common_plan(archive, game, pfx, files, a.update, a.with_ncrypt)
     client = []
     expected_paths = {str(game/rel) for _, rel, _ in files}
     old = ownership(game, pfx)['files']
@@ -1218,7 +1223,7 @@ def standalone(a, archive, game, pfx, files, version):
             backup_files(a, game, pfx, backup)
         apply_common(plan, pfx, game, manual=True)
     LOG.info('Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.')
-    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.skip_ncrypt))
+    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.with_ncrypt))
     return 0
 
 
@@ -1292,7 +1297,6 @@ def dependency_check(game, pfx, version, mods=None):
     if vc:
         LOG.info('       Missing: %s', ', '.join(vc))
     require(not (game/'Data/SFSE/Plugins/ConstellationPlugin.dll').exists(), 'Legacy client present; remove or disable first')
-    powershell_check(pfx)
     require(not missing, 'Missing prerequisites: '+', '.join(missing))
 
 
@@ -1319,12 +1323,12 @@ def amethyst_main():
     p.add_argument('--mod-name', help='Explicit existing mod name or name for a new mod')
     p.add_argument('--amethyst-config', type=Path, help='Amethyst config root, containing games/Starfield/paths.json')
     p.add_argument('--amethyst-cli', default='amethyst-mod-manager-cli', help='CLI command, shell-style quoted arguments permitted')
-    p.add_argument('--skip-ncrypt', action='store_true', help='Do not install NCrypt backport; only for independently verified Proton support')
+    p.add_argument('--with-ncrypt', action='store_true', help='Explicitly install the legacy NCrypt backport and print its override (optional bundle required)')
     p.add_argument('--update', action='store_true', help='Permit replacement of the selected existing mod and launcher/receipt')
     p.add_argument('--allow-shared-update', action='store_true', help='Permit replacement of a mod also referenced by another profile')
     p.add_argument('--wizard', action='store_true', help='Interactive action selection if no action is supplied')
     p.add_argument('--purge', action='store_true', help='Purge selected Constellation data and login settings; independent of --uninstall')
-    p.add_argument('--backup', action='store_true', help='Opt-in backup of application files before changes (not Amethyst mods)')
+    p.add_argument('--backup', action='store_true', help='Opt-in private ZIP backup of application files before changes (not Amethyst mods)')
     p.add_argument('--backup-dir', type=Path, help='Parent directory for opt-in backups')
     p.add_argument('--confirm-destructive', action='store_true', help='With --yes, explicitly authorize replacement/removal/purge without prompts')
     p.add_argument('--yes', action='store_true')
@@ -1363,6 +1367,7 @@ def amethyst_main():
     require(not (a.amethyst and a.manual_client), 'Choose one backend')
     require(not a.dry_run or a.uninstall or a.purge, '--dry-run requires --uninstall or --purge')
     require(not a.adopt_existing or a.uninstall, '--adopt-existing requires --uninstall')
+    require(not a.with_ncrypt or not (a.uninstall or a.purge), '--with-ncrypt is only for installation or checks')
     require(not (a.uninstall or a.purge) or not a.update, 'Removal cannot be combined with --update')
     require(a.job_timeout>0, 'Job timeout must be positive')
     require(not a.allow_shared_update or a.update, '--allow-shared-update requires --update')
@@ -1399,7 +1404,7 @@ def amethyst_main():
     closed_processes()
     probe_lock(staging)
     dependencies = [rel for _, rel in dependency_paths(version)]
-    launcher, plan = common_plan(archive, game, pfx, files, a.update, a.skip_ncrypt)
+    launcher, plan = common_plan(archive, game, pfx, files, a.update, a.with_ncrypt)
     command = shlex.split(a.amethyst_cli)
     require(bool(command), 'Empty CLI command')
     with RPC(command, job_timeout=a.job_timeout) as rpc:
@@ -1519,12 +1524,12 @@ def amethyst_main():
             require((game/rel).is_file(), f'Dependency missing after target deployment: {rel}; enable in target profile and redeploy')
         require(not (game/'Data/SFSE/Plugins/ConstellationPlugin.dll').exists(), 'Legacy client appeared after deployment')
         # Recheck common files after RPC operations. No cross-system transaction is claimed.
-        launcher, plan = common_plan(archive, game, pfx, files, a.update, a.skip_ncrypt)
+        launcher, plan = common_plan(archive, game, pfx, files, a.update, a.with_ncrypt)
         closed_processes()
         probe_lock(staging)
         apply_common(plan, pfx, game)
         LOG.info('Installation completed. Amethyst owns client deployment; use it for updates/removal.')
-    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.skip_ncrypt))
+    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.with_ncrypt))
     LOG.info('Remove launch options before single-player. Do not use launcher update/uninstall on Amethyst-owned files.')
     return 0
 
@@ -1532,7 +1537,7 @@ def amethyst_main():
 if __name__ == '__main__':
     try:
         sys.exit(amethyst_main())
-    except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt, EOFError) as e:
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, KeyboardInterrupt, EOFError) as e:
         LOG.error('%s', e)
         LOG.debug('Failure details', exc_info=True)
         LOG.debug('If an Amethyst mutation was attempted, inspect its job history before retrying.')
