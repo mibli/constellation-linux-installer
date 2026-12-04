@@ -7,25 +7,16 @@ import sys
 import zipfile
 from pathlib import Path
 
-from constellation_installer import cli, compatibility, steam
-from constellation_installer.common import apply_common, backup_files, common_plan, launch_options
+from constellation_installer import cli, steam
 from constellation_installer.exceptions import (
     AmethystConfigurationRequired, GameSelectionRequired, GameVersionRequired,
     PrefixSelectionRequired, ReplacementRequired
 )
 from constellation_installer.installation import install
-from constellation_installer.actions import ownership
 from constellation_installer.payload import payload, release_version
-from constellation_installer.prerequisites import dependency_check, dependency_paths
 from constellation_installer.removal import uninstall
 from constellation_installer.terminal import LOG, finish_log, setup_log as configure_log
-from constellation_installer.utils import require, sha
-
-# Keep existing entry-point imports available to the offline regression suite.
-__all__ = [
-    'apply_common', 'backup_files', 'common_plan', 'compatibility',
-    'dependency_check', 'dependency_paths', 'launch_options', 'ownership', 'sha'
-]
+from constellation_installer.utils import require
 
 INSTALLER_VERSION = '14'
 
