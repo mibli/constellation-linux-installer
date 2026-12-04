@@ -1,7 +1,7 @@
 """Public workflow action interface."""
 
 from .base import (
-    Action, ActionNotRequired, AlternativeAction, AlternativeRequired,
+    Action, ActionNotRequired, ActionPlan, AlternativeAction, AlternativeRequired,
     ConfirmationRequired, PrerequisiteNotMet, plan_execute
 )
 from .configuration import BackupFiles, PrintManualLaunchOptions, SetSteamLaunchOptions
@@ -18,7 +18,7 @@ from .verification import (
 )
 
 __all__ = [
-    'Action', 'ActionNotRequired', 'AlternativeAction', 'AlternativeRequired', 'ConfirmationRequired', 'PrerequisiteNotMet', 'plan_execute',
+    'Action', 'ActionNotRequired', 'ActionPlan', 'AlternativeAction', 'AlternativeRequired', 'ConfirmationRequired', 'PrerequisiteNotMet', 'plan_execute',
     'BackupFiles', 'PrintManualLaunchOptions', 'SetSteamLaunchOptions',
     'ExecutionContext', 'Resource', 'RemoveFile', 'WriteFile', 'ownership', 'ownership_path', 'safe_file',
     'DeployProfile', 'ImportMod', 'RemoveMod',
