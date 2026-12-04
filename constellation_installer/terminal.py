@@ -86,12 +86,12 @@ def preview_group(title, paths):
             LOG.info('')
 
 
-def install_preview(plan):
-    LOG.info('\nPlanned file changes (* selected):')
-    preview_group('Create', [action.destination for action in plan if action.previous_sha256 is None])
-    preview_group('Replace', [action.destination for action in plan if action.previous_sha256 is not None])
+def preview_plan(plan):
+    LOG.info('\nPlanned actions (in execution order):')
+    for line in plan.preview():
+        LOG.info('%s', line)
     if not plan:
-        LOG.info('  No application files need changing.')
+        LOG.info('  No actions required.')
 
 
 def requirement_summary(report):
