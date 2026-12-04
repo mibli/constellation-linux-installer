@@ -9,7 +9,7 @@ import zipfile
 
 from constellation_installer import steam
 from constellation_installer.actions import (
-    ActionPlan, AlternativeAction, PrintManualLaunchOptions, SetSteamLaunchOptions, plan_execute
+    ActionPlan, PrintManualLaunchOptions, SetSteamLaunchOptions, plan_execute
 )
 from constellation_installer.common import launch_options, inspect_steam
 from constellation_installer.terminal import LOG
@@ -47,12 +47,10 @@ class SteamOptionsTests(unittest.TestCase):
         manual = PrintManualLaunchOptions(self.opts)
         action = manual
         if observation is not None:
-            action = AlternativeAction((
-                SetSteamLaunchOptions(
-                    observation.path, observation.snapshot, observation.previous,
-                    observation.updated, observation.options
-                ),
-            ), (manual,))
+            action = SetSteamLaunchOptions(
+                observation.path, observation.snapshot, observation.previous,
+                observation.updated, observation.options
+            )
         plan_execute(ActionPlan([action]), None)
 
     def backups(self):
@@ -135,7 +133,9 @@ class SteamOptionsTests(unittest.TestCase):
         """A changed configuration falls back without overwriting the user's edit."""
         plan = inspect_steam(self.args, self.launcher)
         self.config.write_bytes(fixture('"different"'))
-        self.execute(plan)
+        with self.assertLogs(LOG, 'INFO') as logs:
+            self.execute(plan)
+        self.assertIn('ACTION REQUIRED', '\n'.join(logs.output))
         self.assertEqual(self.config.read_bytes(), fixture('"different"'))
         self.assertEqual(self.backups(), [])
 
@@ -153,6 +153,13 @@ class SteamOptionsTests(unittest.TestCase):
         with mock.patch.object(configuration.backup, 'backup_configuration', side_effect=OSError('test failure')):
             self.execute(plan)
         self.assertEqual(self.config.read_bytes(), fixture())
+
+    def test_mutation_failure_propagates(self):
+        """A failure during mutation is not treated as a safe manual fallback."""
+        plan = inspect_steam(self.args, self.launcher)
+        with mock.patch.object(steam, 'apply_launch_options', side_effect=OSError('mutation failed')):
+            with self.assertRaisesRegex(OSError, 'mutation failed'):
+                self.execute(plan)
 
     def test_symlink_refused(self):
         real = self.config.with_suffix('.real')
