@@ -6,14 +6,14 @@ import re
 import shlex
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 from pathlib import Path
 
 from .amethyst import (
     Amethyst, config_paths, manager_inventory, probe_lock
 )
 from .common import (
-    PURGE_CHARACTER_DATA, PURGE_TEMPLATE_SAVES, backup_selection
+    PURGE_CHARACTER_DATA, PURGE_TEMPLATE_SAVES, backup_paths
 )
 from .compatibility import compatibility_payload
 from .actions import (
@@ -24,14 +24,15 @@ from .actions import (
 from .payload import CLIENT, payload
 from .safety import closed_processes
 from .steam import APP
-from .terminal import confirm_overridable, preview_group, preview_plan
-from .utils import confirm, require, sha
+from .terminal import authorize_plan
+from .utils import require, sha
 
 LOG = logging.getLogger('constellation')
 
 
 @dataclass(frozen=True)
 class ManagedRemovalPlan:
+    profile: str
     name: str
     path: Path
     enabled: bool
@@ -82,9 +83,8 @@ class ManagedRemoval:
         ) == self.game, 'RPC game path does not match discovered Steam game')
         profiles = rpc.list_profiles(APP)
         byname = {profile['name']: profile for profile in profiles}
-        self.args.profile = rpc.current_profile(game, profiles)
-        self.scope['profile'] = self.args.profile
-        LOG.info('Current Amethyst profile: %s', self.args.profile)
+        self.scope['profile'] = rpc.current_profile(game, profiles)
+        LOG.info('Current Amethyst profile: %s', self.scope['profile'])
         rows = {}
         for profile in byname:
             rows[profile] = rpc.list_mods(APP, profile)
@@ -100,7 +100,7 @@ class ManagedRemoval:
 
     def plan(self):
         game, rows = self.inventory()
-        target = self.args.profile
+        target = self.scope['profile']
         candidates = [row for row in rows[target] if self.is_client(row)]
         if self.args.mod_name:
             candidates = [row for row in candidates if row['name']
@@ -169,7 +169,7 @@ class ManagedRemoval:
         require(not row.get('enabled') or matches,
                 'Enabled Constellation mod has no plugin inventory entry; inspect Amethyst')
         return ManagedRemovalPlan(
-            name=name,
+            profile=target, name=name,
             path=path,
             enabled=bool(row.get('enabled')),
             plugin_to_disable=matches[0][0] if matches and matches[0][1]['enabled'] else None,
@@ -177,7 +177,8 @@ class ManagedRemoval:
             deployed_profile=deployed
         )
 
-def managed_actions(plan, profile):
+def managed_actions(plan):
+    profile = plan.profile
     actions = []
     if plan.plugin_to_disable:
         actions.append(SetPluginEnabled(APP, profile, plan.plugin_to_disable, False))
@@ -202,7 +203,7 @@ class RemovalFile:
 
 @dataclass(frozen=True)
 class RemovalEnvironment:
-    files: tuple = ()
+    files: Tuple[RemovalFile, ...] = ()
     managed: Optional[ManagedRemovalPlan] = None
     manager_configured: bool = False
 
@@ -211,15 +212,12 @@ class RemovalEnvironment:
 class RemovalDecisions:
     uninstall: bool = True
     purge: bool = False
-    profile: str = 'Default'
-    backup: bool = False
+    backup: bool = True
     backup_dir: Optional[Path] = None
 
 
 def make_plan(environment, decisions):
     """Select and order removal actions from facts, without inspecting the host."""
-    from .common import BACKUP_TEMPLATE_SAVES, BACKUP_CHARACTER_DATA
-
     local = []
     for item in environment.files:
         if not decisions.uninstall or item.kind in ('purge', 'template'):
@@ -244,15 +242,11 @@ def make_plan(environment, decisions):
             selected.add(item.path)
     actions = []
     if decisions.backup:
-        paths = tuple(sorted({
-            action.destination for action in local
-            if (action.destination.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
-            and (action.destination.name != 'characters.json' or BACKUP_CHARACTER_DATA)
-        }))
+        paths = backup_paths(action.destination for action in local)
         if paths:
             actions.append(BackupFiles(paths, decisions.backup_dir))
     if decisions.uninstall and environment.managed:
-        actions.extend(managed_actions(environment.managed, decisions.profile))
+        actions.extend(managed_actions(environment.managed))
     actions.extend(local)
     return ActionPlan(actions)
 
@@ -435,21 +429,6 @@ def report_removal_policy(a, config, session, launcher, selected, managed_plan):
         LOG.info('Amethyst mods are not included in the optional file backup.')
 
 
-def prepare_removal_backup(a, pfx, selected):
-    backup = backup_selection(a, pfx, selected)
-    if backup:
-        LOG.info('\nOptional backup: %d of %d selected removal files.',
-                 len(backup), len(selected))
-        if set(backup) != set(selected):
-            preview_group('Files excluded from backup by policy',
-                          set(selected)-set(backup))
-        if a.backup is None:
-            a.backup = True if a.yes else confirm("Back up the selected removal files (excluding any listed exceptions)?", default=True)
-    elif a.backup:
-        LOG.info('No files eligible for backup under current policy.')
-    return backup
-
-
 # ---- Workflow orchestration ----
 
 def uninstall(game, pfx, a):
@@ -459,8 +438,6 @@ def uninstall(game, pfx, a):
     with ExitStack() as stack:
         removal = None
         managed_plan = None
-        if a.uninstall and a.amethyst:
-            require(roots, 'No Amethyst configuration matched the selected game')
         if a.uninstall and roots:
             require(len(
                 roots) == 1, 'Multiple Amethyst staging roots; resolve ownership in Amethyst first')
@@ -476,15 +453,13 @@ def uninstall(game, pfx, a):
             managed_plan = removal.plan()
             require(not (a.manual_client and managed_plan),
                     'Managed Constellation detected; omit --manual-client to remove it through Amethyst')
-        return uninstall_files(game, pfx, a, removal, managed_plan)
+        return uninstall_files(game, pfx, a, removal, managed_plan, roots, names)
 
 
-def uninstall_files(game, pfx, a, removal, managed_plan):
+def uninstall_files(game, pfx, a, removal, managed_plan, staging_roots, manager_mods):
     """Build the combined removal plan and apply only after confirmation."""
-    closed_processes()
     data = ownership(game, pfx)
     local = pfx/'drive_c/users/steamuser/AppData/Local'
-    staging_roots, manager_mods = manager_inventory(game, a.amethyst_config)
     manager = bool(manager_mods or managed_plan)
     config = local/'Constellation'
     session = pfx/'drive_c/users/steamuser/Documents/My Games/Starfield/Constellation'
@@ -505,30 +480,19 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     ) if a.uninstall else []
     purge = inspect_purge_files(a.archive, config, session) if a.purge else []
     environment = RemovalEnvironment(tuple(installed + purge), managed_plan, manager)
-    decisions = RemovalDecisions(a.uninstall, a.purge, getattr(a, 'profile', None), backup_dir=a.backup_dir)
-    changes = make_plan(environment, decisions)
-    selected = [action.destination for action in changes if isinstance(action, RemoveFile)]
+    decisions = RemovalDecisions(
+        uninstall=a.uninstall, purge=a.purge, backup=a.backup is not False,
+        backup_dir=a.backup_dir
+    )
+    plan = make_plan(environment, decisions)
+    selected = [action.destination for action in plan if isinstance(action, RemoveFile)]
     report_removal_policy(a, config, session, launcher, selected, managed_plan)
-    if not selected and not managed_plan:
+    if not plan:
         LOG.info('Nothing eligible for removal.')
         return 0
-    if a.dry_run:
-        preview_plan(changes)
-        LOG.info('Preview only; no files or mods removed or backed up.')
-        return 0
-    prepare_removal_backup(a, pfx, selected)
-    plan = make_plan(environment, RemovalDecisions(
-        a.uninstall, a.purge, getattr(a, 'profile', None), a.backup, a.backup_dir
-    ))
-    preview_plan(plan)
-    action = (
-        'uninstallation and data purge' if a.uninstall and a.purge else
-        'uninstallation' if a.uninstall else
-        'purging Constellation data'
-    )
-    if not confirm_overridable(a, 'Do you want to continue with '+action+'?', destructive=True):
-        LOG.info('Cancelled. No files or mods removed or backed up.')
-        return 1
+    plan = authorize_plan(a, plan, 'Proceed with removal?', destructive=True)
+    if plan is None:
+        return 0 if a.dry_run else 1
     closed_processes()
     context = ExecutionContext(
         game, pfx, data,
