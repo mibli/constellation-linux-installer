@@ -7,11 +7,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Tuple
 
-from . import backup as backup_module
 from . import compatibility, steam
-from .actions import (
-    ActionPlan, BackupFiles, ExecutionContext, WriteFile, ownership, plan_execute
-)
+from .actions import WriteFile, ownership
 from .exceptions import SteamConfigurationRequired
 from .payload import CLIENT
 from .utils import require, sha
@@ -201,40 +198,6 @@ def local_actions(environment, update, with_ncrypt=False):
     return actions
 
 
-def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
-    """Compatibility entry point for callers that have not separated discovery."""
-    environment = inspect_local(archive, game, pfx, files, with_ncrypt)
-    return environment.launcher, local_actions(environment, update, with_ncrypt)
-
-
-def apply_common(plan, pfx, game):
-    context = ExecutionContext(game, pfx, ownership(game, pfx))
-    require(plan_execute(ActionPlan(plan), context), 'Local installation interrupted')
-
-
 def replacement_paths(plan):
     """Return destinations that would replace existing files."""
     return [action.destination for action in plan if action.previous_sha256 is not None]
-
-
-def backup_selection(a, pfx, paths):
-    return backup_module.backup_selection(
-        paths,
-        include_template_saves=BACKUP_TEMPLATE_SAVES,
-        include_character_data=BACKUP_CHARACTER_DATA
-    )
-
-
-def backup_files(a, game, pfx, paths):
-    return backup_module.backup_files(
-        game, pfx, backup_selection(a, pfx, paths), backup_dir=a.backup_dir
-    )
-
-
-def execute_backup(a, game, pfx, paths):
-    action = BackupFiles(tuple(paths), a.backup_dir)
-    context = ExecutionContext(game, pfx, {})
-    require(
-        plan_execute(ActionPlan([action]), context),
-        'Backup interrupted'
-    )
