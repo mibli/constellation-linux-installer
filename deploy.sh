@@ -23,6 +23,16 @@ for f in install-linux-rpc.py README-LINUX.md; do
     [[ ! -d "$target/$f" ]] || fail "Destination is a directory: $f"
 done
 
+# Deploy the Python package alongside the entry point.
+package=constellation_installer
+[[ ! -L "$target/$package" ]] || fail 'Remove the existing package directory symlink before deployment.'
+[[ ! -e "$target/$package" || -d "$target/$package" ]] || fail "$package is not a directory."
+module_files=(__init__.py amethyst.py backup.py cli.py compatibility.py exceptions.py payload.py rpc.py safety.py steam.py utils.py)
+for f in "${module_files[@]}"; do
+    [[ -f "$repo/$package/$f" && ! -L "$repo/$package/$f" ]] || fail "Missing or linked module: $f"
+    [[ ! -d "$target/$package/$f" ]] || fail "Destination is a directory: $package/$f"
+done
+
 # Validate optional inputs before writing any overlay files.
 legacy_files=(ncrypt.dll ncrypt-p256-backport.patch SHA256SUMS ncrypt-regression.c BUILD.md LGPL-2.1.txt)
 if (( legacy )); then
@@ -35,16 +45,15 @@ if (( legacy )); then
     # Reuse the installer's exact bundle validator rather than accepting an
     # arbitrary SHA256SUMS file or an untested native/builtin binary format.
     python3 - "$repo" <<'PY'
-import importlib.util
 import sys
 from pathlib import Path
 repo = Path(sys.argv[1])
 sys.dont_write_bytecode = True
-spec = importlib.util.spec_from_file_location('installer', repo/'install-linux-rpc.py')
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
+sys.path.insert(0, str(repo))
+from constellation_installer.compatibility import compatibility_payload
+
 try:
-    installer.compatibility_payload(repo)
+    compatibility_payload(repo)
 except (OSError, ValueError) as exc:
     sys.exit(f'Invalid optional NCrypt bundle: {exc}')
 PY
@@ -62,6 +71,10 @@ copy_file() {
     tmp=''
     printf 'Deployed: %s\n' "${dst#"$target/"}"
 }
+mkdir -p -- "$target/$package"
+for f in "${module_files[@]}"; do
+    copy_file "$repo/$package/$f" "$target/$package/$f" 644
+done
 copy_file "$repo/install-linux-rpc.py" "$target/install-linux-rpc.py" 755
 copy_file "$repo/README-LINUX.md" "$target/README-LINUX.md" 644
 if (( legacy )); then
