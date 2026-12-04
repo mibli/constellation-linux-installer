@@ -3,26 +3,37 @@
 Default: interactive wizard on a terminal; otherwise checks (diagnostic log only).
 No downloads or registry edits. Steam config edits are optional and offline only.
 """
-import argparse
 import datetime
-import fcntl
-import hashlib
 import json
 import logging
 import os
 import re
-import selectors
 import shlex
 import shutil
-import subprocess
 import struct
 import sys
 import tempfile
-import threading
-import time
 import zipfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
+
+from constellation_installer import backup as backup_module
+from constellation_installer import cli, compatibility, steam
+from constellation_installer.amethyst import (
+    Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
+)
+from constellation_installer.compatibility import compatibility_payload
+from constellation_installer.exceptions import (
+    AmethystConfigurationRequired, GameSelectionRequired, GameVersionRequired,
+    PrefixSelectionRequired, ReplacementRequired, SteamConfigurationRequired
+)
+from constellation_installer.payload import (
+    CLIENT, make_archive, payload, release_version, staged_payload_matches,
+    verify_payload
+)
+from constellation_installer.safety import closed_processes
+from constellation_installer.utils import confirm, require, sha
+
 
 # Editable release policy: only exact archive-template saves are eligible.
 # Character storage is not yet confirmed by the developers; preserve by default.
@@ -32,7 +43,6 @@ BACKUP_CHARACTER_DATA = False
 PURGE_CHARACTER_DATA = False
 INSTALLER_VERSION = '14'
 APP = '1716740'
-CLIENT = Path('Data/SFSE/Plugins/ConstellationClient.dll')
 # Release-independent dependency definition; Nexus identifiers are useful for
 # manager integration. Actual game files are authoritative for compatibility.
 DEPENDENCIES = (
@@ -50,526 +60,6 @@ def dependency_paths(version):
             for entry in DEPENDENCIES for rel in entry['files']]
 
 
-def vdf(path):
-    """Parse quoted Steam KeyValues, including nested objects and comments."""
-    tokens = re.findall(r'"(?:\\.|[^"\\])*"|//[^\n]*|[{}]|[^\s{}"]+',
-                        path.read_text(encoding='utf-8-sig'))
-    tokens = iter(t for t in tokens if not t.startswith('//'))
-
-    def decode(t):
-        return re.sub(r'\\([\\"])', r'\1', t[1:-1]) if t.startswith('"') else t
-
-    def obj(nested=False):
-        result = {}
-        for k in tokens:
-            if k == '}':
-                if not nested:
-                    raise ValueError('Unexpected closing brace')
-                return result
-            val = next(tokens, None)
-            if val is None or val == '}':
-                raise ValueError('Incomplete VDF')
-            result[decode(k)] = obj(True) if val == '{' else decode(val)
-        if nested:
-            raise ValueError('Unclosed VDF object')
-        return result
-    return obj()
-
-
-def discover(root_override):
-    home = Path.home()
-    roots = [root_override] if root_override else [home/'.steam/steam', home/'.steam/root',
-                                                   Path(os.environ.get('XDG_DATA_HOME', str(
-                                                       home/'.local/share')))/'Steam',
-                                                   home/'.var/app/com.valvesoftware.Steam/data/Steam',
-                                                   home/'.var/app/com.valvesoftware.Steam/.local/share/Steam']
-    games, libraries, seen = {}, set(), set()
-    for root in roots:
-        LOG.debug("Steam root candidate (%s): %s",
-                  "--steam-root" if root_override else "standard location", root)
-        root = root.expanduser().resolve()
-        if root in seen or not root.is_dir():
-            LOG.debug("Steam root skipped (duplicate or missing): %s", root)
-            continue
-        LOG.debug("Steam root accepted: %s", root)
-        seen.add(root)
-        libs = {root}
-        for cfg in (root/'steamapps/libraryfolders.vdf', root/'config/libraryfolders.vdf'):
-            if not cfg.is_file():
-                LOG.debug("Steam library configuration absent: %s", cfg)
-                continue
-            LOG.debug("Reading Steam library configuration: %s", cfg)
-            data = vdf(cfg)
-            data = data.get('libraryfolders', data.get('LibraryFolders', {}))
-            for k, item in data.items():
-                if not k.isdigit():
-                    continue
-                p = item.get('path') if isinstance(item, dict) else item
-                if p:
-                    lib_path = Path(p).expanduser().resolve()
-                    LOG.debug(
-                        "Steam library %s discovered from %s (entry %s)", lib_path, cfg, k)
-                    libs.add(lib_path)
-        libraries.update(libs)
-        for lib in libs:
-            manifest = lib/'steamapps'/f'appmanifest_{APP}.acf'
-            if not manifest.is_file():
-                LOG.debug("Starfield manifest absent: %s", manifest)
-                continue
-            LOG.debug("Reading Starfield manifest: %s", manifest)
-            state = vdf(manifest).get('AppState', {})
-            if state.get('appid') != APP or not state.get('installdir'):
-                continue
-            game = (lib/'steamapps/common'/state['installdir']).resolve()
-            if (game/'Starfield.exe').is_file():
-                games[game] = lib
-                LOG.debug('Starfield path %s derived from %s (installdir=%s)',
-                          game, manifest, state['installdir'])
-            else:
-                LOG.debug('Starfield executable absent: %s',
-                          game/'Starfield.exe')
-    return games, libraries
-
-
-def sha(path):
-    with path.open('rb') as f:
-        h = hashlib.sha256()
-        for chunk in iter(lambda: f.read(1024*1024), b''):
-            h.update(chunk)
-    return h.hexdigest().upper()
-
-
-def winpath(pfx, path):
-    path = path.resolve()
-    try:
-        return 'C:/' + path.relative_to((pfx/'drive_c').resolve()).as_posix()
-    except ValueError:
-        pass
-    z = pfx/'dosdevices/z:'
-    if not z.exists():
-        raise ValueError(
-            'No Z: drive mapping; configure it or use a custom mapping.')
-    return 'Z:/' + path.relative_to(z.resolve()).as_posix()
-
-
-# ---- Optional Amethyst RPC backend (experimental, protocol v1) ----
-class RPC:
-    def __init__(self, command, timeout=60, job_timeout=900):
-        self.command = command
-        self.timeout, self.job_timeout = timeout, job_timeout
-        self.sequence = 0
-        self.proc = None
-        self.buffer = b''
-        self.active_job = None
-
-    def __enter__(self):
-        self.proc = subprocess.Popen(self.command + ['headless', '--stdio'],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        self.stderr_thread = threading.Thread(
-            target=self._read_stderr, daemon=True)
-        self.stderr_thread.start()
-        self.selector = selectors.DefaultSelector()
-        self.selector.register(self.proc.stdout, selectors.EVENT_READ)
-        return self
-
-    def _read_stderr(self):
-        for line in self.proc.stderr:
-            LOG.debug("Amethyst: %s", line.decode(
-                "utf-8", errors="replace").rstrip())
-
-    def __exit__(self, typ, val, tb):
-        if self.active_job:
-            LOG.warning(
-                'RPC job may be unfinished. Inspect Amethyst job history before retrying: %s', self.active_job)
-        self.selector.close()
-        try:
-            self.proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            self.proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            # Do not silently kill a service with a potentially active mutation.
-            LOG.warning(
-                'Amethyst RPC service did not exit promptly; PID %s', self.proc.pid)
-        self.proc.stdout.close()
-        if self.proc.poll() is not None:
-            self.stderr_thread.join(timeout=2)
-            self.proc.stderr.close()
-
-    def call(self, method, params=None):
-        self.sequence += 1
-        LOG.debug('RPC request: %s', method)
-        req = {'jsonrpc': '2.0', 'id': self.sequence,
-               'method': method, 'params': params or {}}
-        self.proc.stdin.write((json.dumps(req)+'\n').encode())
-        self.proc.stdin.flush()
-        deadline = time.monotonic() + self.timeout
-        while b'\n' not in self.buffer:
-            left = deadline-time.monotonic()
-            if left <= 0 or not self.selector.select(left):
-                raise ValueError(
-                    f'RPC timeout: {method}; do not blindly retry a mutation')
-            chunk = os.read(self.proc.stdout.fileno(), 65536)
-            if not chunk:
-                raise ValueError(f'RPC service disconnected: {method}')
-            self.buffer += chunk
-            if len(self.buffer) > 64*1024*1024:
-                raise ValueError('RPC response exceeds 64 MiB')
-        line, self.buffer = self.buffer.split(b'\n', 1)
-        res = json.loads(line)
-        if res.get('jsonrpc') != '2.0' or res.get('id') != self.sequence:
-            raise ValueError(f'Unexpected RPC response to {method}')
-        if 'error' in res:
-            raise ValueError(
-                f'{method}: {json.dumps(res["error"], ensure_ascii=False)}')
-        return res['result']
-
-    def job(self, method, params):
-        LOG.debug('RPC job: %s', method)
-        labels = {
-            'restore.start': 'Restoring current deployment...',
-            'downloads.install.start': 'Importing Constellation...',
-            'mods.set_enabled.start': 'Activating mod...',
-            'plugins.set_enabled.start': 'Activating plugin...',
-            'deploy.start': 'Deploying profile...'
-        }
-        if method == 'mods.remove.start':
-            LOG.info('Removing Constellation through Amethyst...')
-        elif method in ('mods.set_enabled.start', 'plugins.set_enabled.start') and all(
-            not change['enabled'] for change in params['changes']
-        ):
-            LOG.info('Deactivating mod...' if method.startswith(
-                'mods.') else 'Deactivating plugin...')
-        elif method in labels:
-            LOG.info(labels[method])
-        job = self.call(method, params)['job']
-        self.active_job = job['id']
-        deadline = time.monotonic()+self.job_timeout
-        while True:
-            state = job['state']
-            if state == 'succeeded':
-                self.active_job = None
-                return job.get('result') or {}
-            if state in ('failed', 'cancelled', 'interrupted'):
-                self.active_job = None
-                LOG.debug('Failed RPC job: %s', json.dumps(
-                    job, ensure_ascii=False))
-                try:
-                    events = self.call(
-                        'jobs.events', {'job_id': job['id'], 'after': 0, 'wait_ms': 0})
-                    LOG.debug('Failed RPC job events: %s',
-                              json.dumps(events, ensure_ascii=False))
-                except (ValueError, OSError, KeyError) as exc:
-                    LOG.debug('Could not read job events: %s', exc)
-                hint = ' Close Amethyst completely and inspect its job history before retrying.' if method == 'restore.start' else ''
-                raise ValueError(
-                    f'{method}: {state}: {job.get("error")}{hint}')
-            if state == 'waiting_for_input' or time.monotonic() >= deadline:
-                if job.get('cancellable'):
-                    self.call('jobs.cancel', {'job_id': job['id']})
-                raise ValueError(
-                    f'{method}: {state} or timeout; inspect job {job["id"]} in Amethyst')
-            if state not in ('queued', 'running'):
-                raise ValueError(f'Unexpected job state {state}')
-            time.sleep(.35)
-            job = self.call('jobs.get', {'job_id': job['id']})['job']
-
-
-# ---- Process, ownership and locking safeguards ----
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def closed_processes():
-    found = []
-    for proc in Path('/proc').glob('[0-9]*/cmdline'):
-        if proc.parent.name == str(os.getpid()):
-            continue
-        try:
-            args = proc.read_bytes().split(b'\0')
-            names = [x.lower().replace(b'\\', b'/').rsplit(b'/', 1)[-1]
-                     for x in args if x]
-            # Match executable/script basenames and process comm; never exempt
-            # a GUI merely because an unrelated argument contains "rpc".
-            comm = (proc.parent/'comm').read_text().strip()
-            def normalized(x): return re.sub(rb'[^a-z0-9]', b'', x.lower())
-            known = {b'amethystmodmanager', b'amethystmodmanagerpy', b'amethystmodmanagergui',
-                     b'amethystmodmanagerguipy', b'amethystmodmana', b'amethystmodmanagercli', b'amethystmodmanagerclipy'}
-            gui = any(normalized(x) in known for x in names+[comm.encode()])
-            cli = any(normalized(x) in (b'amethystmodmanagercli',
-                      b'amethystmodmanagerclipy') for x in names)
-            headless = cli and b'headless' in args and b'--stdio' in args
-            game_running = any(x in (b'starfield.exe', b'sfse_loader.exe',
-                               b'constellation launcher.exe') for x in names)
-            if game_running or (gui and not headless):
-                found.append(f'{proc.parent.name} ({comm})')
-                LOG.debug('Blocking process PID=%s comm=%s executable/script names=%s',
-                          proc.parent.name, comm, names)
-        except OSError:
-            pass
-    require(
-        not found, f'Close Starfield, Constellation and Amethyst GUI first (matching processes: {found})')
-
-
-def probe_lock(staging):
-    lock = staging/'.amethyst-operation.lock'
-    if not lock.exists():
-        return
-    fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError(
-                'Amethyst operation lock is held; close active operations')
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-    # This is only a preflight snapshot. Never hold the lock across RPC calls.
-
-
-def config_paths(game, pfx, override):
-    home = Path.home()
-    roots = [override] if override else [Path(os.environ.get(
-        'XDG_CONFIG_HOME', str(home/'.config')))/'AmethystModManager']
-    if not override:
-        roots += list((home/'.var/app').glob('*/config/AmethystModManager'))
-    matches = []
-    for root in roots:
-        if not root:
-            continue
-        file = root.expanduser()/'games/Starfield/paths.json'
-        LOG.debug('Amethyst configuration candidate (%s): %s',
-                  '--amethyst-config' if override else 'standard location', file)
-        if not file.is_file():
-            LOG.debug('Amethyst configuration absent: %s', file)
-            continue
-        data = json.loads(file.read_text())
-        LOG.debug('Amethyst paths from %s: game_path=%s; prefix_path=%s; staging_path=%s; deploy_mode=%s', file, data.get(
-            'game_path'), data.get('prefix_path'), data.get('staging_path'), data.get('deploy_mode'))
-        if Path(data.get('game_path', '')).resolve() == game and Path(data.get('prefix_path', '')).resolve() == pfx:
-            matches.append((file, data))
-            LOG.debug(
-                "Amethyst configuration matched Steam game and prefix: %s", file)
-        else:
-            LOG.debug(
-                "Amethyst configuration does not match selected game/prefix: %s", file)
-    require(len(matches) == 1,
-            'Cannot uniquely match Amethyst paths.json to discovered Steam game/prefix; use --amethyst-config')
-    return matches[0]
-
-
-def manager_inventory(game, override=None):
-    """Read only: distinguish configured games from staged Constellation mods."""
-    roots = [Path(os.environ.get('XDG_CONFIG_HOME', str(
-        Path.home()/'.config')))/'AmethystModManager']
-    roots += list((Path.home()/'.var/app').glob('*/config/AmethystModManager'))
-    if override:
-        roots.append(override.expanduser())
-    staging_roots = set()
-    names = set()
-    for root in sorted(set(roots)):
-        f = root/'games/Starfield/paths.json'
-        LOG.debug('Checking Amethyst ownership configuration: %s', f)
-        if not f.is_file():
-            continue
-        cfg = json.loads(f.read_text())
-        if Path(cfg.get('game_path', '')).resolve() != game:
-            continue
-        require(bool(cfg.get('staging_path')),
-                f'Amethyst staging path absent in {f}')
-        staging = Path(cfg['staging_path']).resolve()
-        require(staging.is_dir(),
-                f'Amethyst staging directory unavailable: {staging}')
-        staging_roots.add(staging)
-        LOG.debug('Amethyst configuration matched %s; staging=%s', f, staging)
-        probe_lock(staging)
-        mods = staging/'mods'
-        if mods.is_dir():
-            for mod in mods.iterdir():
-                if mod.is_dir() and any(x.is_file() and x.name.casefold() == 'constellationclient.dll' for x in mod.rglob('*')):
-                    names.add(mod.name)
-                    LOG.debug('Managed Constellation candidate: %s', mod)
-    return staging_roots, names
-
-
-@contextmanager
-def direct_manager_guard(staging_roots):
-    # Direct filesystem writes only. Never hold these locks across RPC calls.
-    with ExitStack() as stack:
-        for staging in sorted(staging_roots):
-            lock = staging/'.amethyst-operation.lock'
-            fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            stack.callback(os.close, fd)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError(
-                    'Amethyst operation lock is held; close active operations')
-            stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
-            require(os.fstat(fd).st_ino == lock.lstat().st_ino and os.fstat(
-                fd).st_dev == lock.lstat().st_dev, 'Amethyst operation lock changed')
-        yield
-
-
-# ---- Release archive and integrity verification ----
-
-def payload(archive):
-    source = archive/'game'
-    require((source/CLIENT).is_file() and (source /
-            'Data/ConstellationMP.esm').is_file(), 'Invalid Constellation client archive')
-    files = []
-    for f in sorted(source.rglob('*')):
-        require(not f.is_symlink(), f'Archive contains symlink: {f}')
-        if not f.is_file():
-            continue
-        rel = f.relative_to(source)
-        require(rel.parts[0] == 'Data' and len(
-            rel.parts) > 1, f'Unsupported game-root file {rel}; review routing for this release')
-        require(not (rel.name.casefold().startswith('versionlib-') and rel.suffix.casefold() ==
-                '.bin'), f'Archive contains Address Library dependency: {rel}; install it separately')
-        files.append((f, rel, sha(f)))
-    require(len({str(r).casefold() for _, r, _ in files}) ==
-            len(files), 'Archive has case-colliding paths')
-    return files
-
-
-def verify_payload(files, root, strip_data=False):
-    bad = []
-    for _, rel, digest in files:
-        p = root/(Path(*rel.parts[1:]) if strip_data else rel)
-        if not p.is_file() or sha(p) != digest:
-            bad.append(str(rel))
-    return bad
-
-
-def staged_payload_matches(files, root):
-    if not root.is_dir() or verify_payload(files, root, True):
-        return False
-    expected = {Path(*r.parts[1:]).as_posix() for _, r, _ in files}
-    actual = {f.relative_to(root).as_posix() for f in root.rglob(
-        '*') if f.is_file() and f.relative_to(root).as_posix() != 'meta.ini'}
-    return expected == actual
-
-
-def make_archive(files):
-    # Keep a reusable archive outside Amethyst's own configuration/staging.
-    fingerprint = hashlib.sha256(json.dumps(
-        [(str(r), h) for _, r, h in files]).encode()).hexdigest()
-    root = Path(os.environ.get('XDG_CACHE_HOME', str(
-        Path.home()/'.cache')))/'constellation-installer/archives'
-    root.mkdir(parents=True, exist_ok=True)
-    final = root/f'Constellation-client-{fingerprint[:20]}.zip'
-
-    def verify(path):
-        with zipfile.ZipFile(path) as z:
-            expected = {r.as_posix(): h for _, r, h in files}
-            require(set(z.namelist()) == set(expected) and len(z.namelist()) == len(
-                expected), 'Cached archive has unexpected files')
-            for name, h in expected.items():
-                require(hashlib.sha256(z.read(name)).hexdigest().upper()
-                        == h, 'Cached archive hash mismatch')
-    if final.exists():
-        verify(final)
-        return final
-    with tempfile.NamedTemporaryFile(dir=root, suffix='.zip', delete=False) as t:
-        temp = Path(t.name)
-    try:
-        with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED) as z:
-            for f, rel, _ in files:
-                z.write(f, rel.as_posix())
-        verify(temp)
-        os.replace(temp, final)
-    finally:
-        temp.unlink(missing_ok=True)
-    return final
-
-
-def release_version(archive, override):
-    if override:
-        require(bool(re.fullmatch(r'\d+\.\d+\.\d+', override)),
-                'Expected --game-version MAJOR.MINOR.BUILD')
-        return override
-    versions = set()
-    for p in archive.glob('*.ps1'):
-        text = p.read_text(encoding='utf-8-sig', errors='replace')
-        versions.update(re.findall(r"\$ver\s+-eq\s+'(\d+\.\d+\.\d+)'", text))
-    require(len(versions) == 1,
-            'Cannot determine supported game version from Windows installer; supply --game-version')
-    return versions.pop()
-
-
-# ---- Linux-only launcher compatibility ----
-
-def compatibility_payload(archive):
-    root = (archive/'linux-compat').resolve()
-    dll = root/'ncrypt.dll'
-    patch = root/'ncrypt-p256-backport.patch'
-    manifest = root/'SHA256SUMS'
-    require(all(p.is_file() and not p.is_symlink() and p.resolve() == p
-                for p in (dll, patch, manifest)),
-            'Incomplete optional linux-compat bundle (DLL, patch, SHA256SUMS required)')
-    entries = {}
-    for line in manifest.read_text(encoding='ascii').splitlines():
-        m = re.fullmatch(
-            r'([0-9a-fA-F]{64}) [ *](ncrypt\.dll|ncrypt-p256-backport\.patch)', line)
-        require(m and m[2] not in entries, 'Invalid compatibility SHA256SUMS')
-        entries[m[2]] = m[1].upper()
-    require(set(entries) == {dll.name, patch.name},
-            'Incomplete compatibility SHA256SUMS')
-    for f in (dll, patch):
-        require(sha(f) == entries[f.name],
-                f'Compatibility checksum mismatch: {f}')
-    raw = dll.read_bytes()
-    require(len(raw) >= 64 and raw[:2] == b'MZ', 'Invalid NCrypt PE header')
-    offset = struct.unpack_from('<I', raw, 60)[0]
-    require(offset <= len(raw)-26 and raw[offset:offset+4] == b'PE\0\0'
-            and struct.unpack_from('<H', raw, offset+4)[0] == 0x8664
-            and struct.unpack_from('<H', raw, offset+22)[0] & 0x2000
-            and struct.unpack_from('<H', raw, offset+24)[0] == 0x20b,
-            'NCrypt must be a Windows x64 PE32+ DLL')
-    require(b'Wine builtin DLL' not in raw,
-            'NCrypt has a Wine builtin marker; use native relink')
-    LOG.debug('Bundled NCrypt SHA256: %s', entries[dll.name])
-    # Keep the archive-relative spelling so apply_common can revalidate the bundle.
-    return archive/'linux-compat/ncrypt.dll'
-
-
-def compatibility_plan(archive, game, pfx, launcher, update, with_ncrypt=False):
-    dst = launcher.parent/'ncrypt.dll'
-    if launcher.parent.is_dir():
-        require(not any(p.name.casefold() == 'ncrypt.dll' and p.name != 'ncrypt.dll'
-                        for p in launcher.parent.iterdir()),
-                'Case-variant ncrypt.dll exists; resolve manually')
-    if not with_ncrypt:
-        require(not dst.exists() and not dst.is_symlink(),
-                'Existing application-local ncrypt.dll: uninstall/adopt it or remove it manually before normal installation')
-        return []
-    dll = compatibility_payload(archive)
-    require(not dst.is_symlink() and dst.resolve() ==
-            dst, f'Unsafe NCrypt destination: {dst}')
-    if dst.exists():
-        require(dst.is_file() and dst.stat().st_nlink == 1,
-                f'Unsafe/linked NCrypt destination: {dst}')
-        old = sha(dst)
-        if old == sha(dll):
-            LOG.info('  [OK] Application-local NCrypt already matches bundle.')
-            return []
-        entry = ownership(game, pfx)['files'].get(str(dst), {})
-        require(entry.get('kind') == 'launcher' and entry.get('sha256') == old,
-                'Different unowned or modified ncrypt.dll: inspect/remove it manually before installing')
-        require(update, 'Bundled NCrypt differs; use --update explicitly')
-    else:
-        old = None
-    LOG.info(
-        '  [PLAN] Application-local NCrypt backport (tested on Proton 11.0-3 x64)')
-    return [(dst, dll, None, old)]
-
-
 def launch_options(launcher, with_ncrypt=False):
     code = ('args=("$@"); for i in "${!args[@]}"; do if [[ "${args[$i]}" == *Starfield.exe ]]; then '
             'args[$i]='+shlex.quote(str(launcher)) +
@@ -579,152 +69,24 @@ def launch_options(launcher, with_ncrypt=False):
     return override+'env -u DOTNET_ROOT -u DOTNET_BUNDLE_EXTRACT_BASE_DIR bash -c '+shlex.quote(code)+' -- %command%'
 
 
-# ---- Optional offline Steam launch options ----
-
-def steam_running():
-    """Conservative process snapshot; Steam must stay closed during the edit."""
-    names = {b'steam', b'steam.exe', b'steam.sh', b'steamwebhelper', b'steamwebhelper.exe',
-             b'steam-runtime-launcher-service'}
-    for proc in Path('/proc').glob('[0-9]*'):
-        try:
-            if proc.stat().st_uid != os.getuid():
-                continue
-            comm = (proc/'comm').read_bytes().strip().lower()
-            args = (proc/'cmdline').read_bytes().split(b'\0')
-            basenames = {arg.rsplit(b'/', 1)[-1].lower() for arg in args[:2]}
-            if comm in names or comm == b'steam-runtime-l' or basenames & names:
-                return True
-        except FileNotFoundError:
-            continue
-        except OSError:
-            # Unreadable same-user process: cannot establish safe offline state.
-            return True
-    return False
-
-
-def steam_config_path(a):
-    home = Path.home()
-    roots = [a.steam_root] if a.steam_root else [home/'.steam/steam', home/'.steam/root',
-                                                 Path(os.environ.get('XDG_DATA_HOME', str(
-                                                     home/'.local/share')))/'Steam',
-                                                 home/'.var/app/com.valvesoftware.Steam/data/Steam',
-                                                 home/'.var/app/com.valvesoftware.Steam/.local/share/Steam']
-    paths = set()
-    for root in {p.expanduser().resolve() for p in roots}:
-        for path in (root/'userdata').glob('*/config/localconfig.vdf'):
-            account = path.parent.parent.name
-            if not account.isascii() or not account.isdecimal() or account == '0':
-                continue
-            if a.steam_account and account != a.steam_account:
-                continue
-            if path.is_file():
-                paths.add(path)
-    require(len(paths) == 1, 'Cannot uniquely select Steam user config; use --steam-root / --steam-account ACCOUNT_ID or configure manually')
-    return paths.pop()
-
-
-def steam_config_snapshot(path):
-    require(path.resolve() == path and not path.is_symlink(),
-            'Unsafe Steam config path')
-    with path.open('rb') as f:
-        st = os.fstat(f.fileno())
-        require(st.st_uid == os.getuid() and st.st_nlink == 1,
-                'Steam config is not an exclusively owned file')
-        raw = f.read()
-        end = os.fstat(f.fileno())
-
-    def identity(s): return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns,
-                             s.st_ctime_ns, s.st_mode, s.st_uid, s.st_gid, s.st_nlink)
-    require(identity(st) == identity(end) == identity(
-        path.stat()), 'Steam config changed while reading')
-    return raw, identity(st)
-
-
-def steam_vdf_launch_options(raw, options):
-    """Return old value (None=absent) and new bytes; edit only the exact app key.
-
-    Reject unknown syntax, duplicate keys on the selected path and missing app
-    sections instead of rewriting the document or inventing a Steam account.
-    """
-    text = raw.decode('utf-8-sig')
-    bom = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
-    pattern = re.compile(r'\s+|//[^\r\n]*|"(?:\\.|[^"\\])*"|[{}]')
-    tokens = []
-    pos = 0
-    while pos < len(text):
-        match = pattern.match(text, pos)
-        require(match is not None,
-                'Unsupported Steam VDF syntax; configure manually')
-        s = match.group()
-        if not s.isspace() and not s.startswith('//'):
-            tokens.append((s, match.start(), match.end()))
-        pos = match.end()
-    index = 0
-
-    def decode(s):
-        return re.sub(r'\\([\\"])', r'\1', s[1:-1])
-
-    def obj(nested=False):
-        nonlocal index
-        rows = []
-        while index < len(tokens):
-            key = tokens[index]
-            index += 1
-            if key[0] == '}':
-                require(nested, 'Unexpected closing Steam VDF brace')
-                return rows, key[1]
-            require(key[0].startswith('"') and index <
-                    len(tokens), 'Invalid Steam VDF key')
-            val = tokens[index]
-            index += 1
-            if val[0] == '{':
-                rows.append((decode(key[0]), obj(True), key, val))
-            else:
-                require(val[0].startswith('"'), 'Invalid Steam VDF value')
-                rows.append((decode(key[0]), decode(val[0]), key, val))
-        require(not nested, 'Unclosed Steam VDF object')
-        return rows, len(text)
-    rows, _ = obj()
-    for name in ('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', APP):
-        found = [row for row in rows if row[0].casefold() == name.casefold()]
-        require(len(found) == 1 and isinstance(
-            found[0][1], tuple), f'Missing or ambiguous Steam VDF section: {name}')
-        rows, close = found[0][1]
-    found = [row for row in rows if row[0].casefold() == 'launchoptions']
-    require(len(found) <= 1 and (not found or isinstance(
-        found[0][1], str)), 'Ambiguous Steam LaunchOptions')
-    quoted = '"' + options.replace('\\', '\\\\').replace('"', '\\"') + '"'
-    old = found[0][1] if found else None
-    if old == options:
-        return old, raw
-    if found:
-        _, _, _, val = found[0]
-        new = text[:val[1]] + quoted + text[val[2]:]
-    else:
-        # Insert before the closing brace, preserving every existing byte.
-        newline = '\r\n' if '\r\n' in text else '\n'
-        line_start = text.rfind('\n', 0, close) + 1
-        indent = text[line_start:close]
-        if indent.strip():
-            new = text[:close] + newline + '\t"LaunchOptions"\t\t' + \
-                quoted + newline + text[close:]
-        else:
-            new = text[:line_start] + indent + '\t"LaunchOptions"\t\t' + \
-                quoted + newline + text[line_start:]
-    return old, bom + new.encode('utf-8')
-
-
 def steam_options_plan(a, launcher):
     if not a.install or not (a.wizard or a.set_steam_launch_options):
         return None
-    if steam_running():
+    if steam.steam_running():
         LOG.info('\nSteam is running. Launch options will need to be set manually.\n')
         return None
     try:
-        path = steam_config_path(a)
-        snapshot = steam_config_snapshot(path)
+        path = steam.steam_config_path(a.steam_root, a.steam_account)
+        snapshot = steam.steam_config_snapshot(path)
         options = launch_options(launcher, a.with_ncrypt)
-        old, new = steam_vdf_launch_options(snapshot[0], options)
+        old, new = steam.steam_vdf_launch_options(snapshot[0], options)
+    except SteamConfigurationRequired as exc:
+        LOG.warning(
+            "\n"
+            "%s; use --steam-root / --steam-account ACCOUNT_ID or configure manually.\n",
+            exc
+        )
+        return None
     except (OSError, ValueError, RecursionError) as exc:
         LOG.warning('\nAutomatic Steam configuration unavailable: %s\n', exc)
         return None
@@ -739,40 +101,25 @@ def steam_options_plan(a, launcher):
         print('Current:  '+(repr(old) if old is not None else '(not set)'))
     LOG.info('Proposed: %s\nPrevious options will be backed up automatically. Keep Steam closed.\n', options)
     if not a.set_steam_launch_options:
-        if not sys.stdin.isatty() or confirm("Replace Steam launch options automatically?", default=False):
+        if not sys.stdin.isatty() or not confirm("Replace Steam launch options automatically?", default=False):
             return None
     return (path, snapshot, old, new, options)
 
 
 def backup_steam_options(path, old, options):
-    root = Path(os.environ.get('XDG_STATE_HOME', str(Path.home()/'.local/state'))
-                ).expanduser().resolve()/'constellation-installer/backups'
-    root.mkdir(parents=True, exist_ok=True)
-    data = {'schema': 1, 'appid': APP, 'steam_account_id': path.parent.parent.name,
-            'config': str(path), 'original': {'present': old is not None, 'value': old},
-            'replacement': options}
-    with tempfile.NamedTemporaryFile(prefix='.steam-launch-options-', suffix='.tmp', dir=root, delete=False) as f:
-        temp = Path(f.name)
-    dest = root/(temp.name[1:-4]+'.zip')
-    try:
-        with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED) as z:
-            info = zipfile.ZipInfo('steam-launch-options.json')
-            info.create_system = 3
-            info.external_attr = 0o100600 << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            z.writestr(info, (json.dumps(data, indent=2)+'\n').encode())
-        with zipfile.ZipFile(temp) as z:
-            require(z.testzip() is None and json.loads(z.read(
-                'steam-launch-options.json')) == data, 'Steam options backup verification failed')
-        with temp.open('rb') as f:
-            os.fsync(f.fileno())
-        require(not dest.exists() and not dest.is_symlink(),
-                'Steam backup destination already exists')
-        os.replace(temp, dest)
-    finally:
-        temp.unlink(missing_ok=True)
-    LOG.info('\nPrevious Steam launch options backed up to:\n  %s\n  Keep this private; launch arguments may contain sensitive values.\n', dest)
-    return dest
+    destination = backup_module.backup_configuration(
+        steam.launch_options_backup_data(path, old, options),
+        'steam-launch-options.json',
+        'steam-launch-options'
+    )
+    LOG.info(
+        "\n"
+        "Previous Steam launch options backed up to:\n"
+        "  %s\n"
+        "  Keep this private; launch arguments may contain sensitive values.\n",
+        destination
+    )
+    return destination
 
 
 def finish_steam_options(a, launcher, plan):
@@ -780,33 +127,31 @@ def finish_steam_options(a, launcher, plan):
     if plan is not None:
         path, snapshot, old, new, desired = plan
         try:
-            require(not steam_running(), 'Steam started after the preview')
-            require(steam_config_snapshot(path) == snapshot,
+            require(not steam.steam_running(), 'Steam started after the preview')
+            require(steam.steam_config_snapshot(path) == snapshot,
                     'Steam config changed after the preview')
-            require(desired == options,
-                    'Launch options changed after the preview')
+            require(desired == options, 'Launch options changed after the preview')
             if new != snapshot[0]:
                 backup_steam_options(path, old, options)
-                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-                    temp = Path(f.name)
-                    try:
-                        f.write(new)
-                        # Preserve original mode and group; refuse if not possible.
-                        os.fchown(f.fileno(), -1, snapshot[1][7])
-                        os.fchmod(f.fileno(), snapshot[1][5] & 0o777)
-                        f.flush()
-                        os.fsync(f.fileno())
-                        require(steam_config_snapshot(path) == snapshot and not steam_running(
-                        ), 'Steam or its config changed before replacement')
-                        os.replace(temp, path)
-                    finally:
-                        temp.unlink(missing_ok=True)
+            steam.apply_launch_options(path, snapshot, new)
             LOG.info('\nSteam launch options configured for account %s.\n',
                      path.parent.parent.name)
             return
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
             LOG.warning('\nSteam configuration was not completed: %s\n', exc)
-    LOG.info('\n%s\nACTION REQUIRED — Steam launch options\n\nSteam > Starfield > Properties > Launch Options\nReplace the existing options with:\n\n%s\n\n%s\n', '='*64, options, '='*64)
+    LOG.info(
+        "\n"
+        "%s\n"
+        "ACTION REQUIRED — Steam launch options\n"
+        "\n"
+        "Steam > Starfield > Properties > Launch Options\n"
+        "Replace the existing options with:\n"
+        "\n"
+        "%s\n"
+        "\n"
+        "%s\n",
+        '=' * 64, options, '=' * 64
+    )
 
 
 # ---- Local launcher, saves and ownership manifest ----
@@ -823,7 +168,7 @@ def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
     shipped = sorted((archive/'saves').glob('*.sfs'))
     require(bool(shipped), 'No starting save in archive')
     settings = {'MasterUrl': 'http://play.projectconstellations.com:5210',
-                'SfsePath': winpath(pfx, game/'sfse_loader.exe'), 'DllPath': winpath(pfx, game/CLIENT)}
+                'SfsePath': steam.winpath(pfx, game/'sfse_loader.exe'), 'DllPath': steam.winpath(pfx, game/CLIENT)}
     receipt = {'Files': [{'Path': str(r).replace(
         '/', '\\'), 'Sha256': h, 'Preexisting': False} for _, r, h in files]}
     plan = []
@@ -838,8 +183,10 @@ def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
         require(not dst.exists() or update,
                 f'Launcher differs: {dst}; use --update explicitly')
         plan.append((dst, f, None, sha(dst) if dst.exists() else None))
-    plan.extend(compatibility_plan(archive, game,
-                pfx, launcher, update, with_ncrypt))
+    plan.extend(compatibility.compatibility_plan(
+        archive, launcher, update, with_ncrypt,
+        owned_files=ownership(game, pfx)['files'] if with_ncrypt else None
+    ))
     for f in shipped:
         dst = saves/f.name
         if not dst.exists():
@@ -983,12 +330,10 @@ class ManagedRemoval:
                 'jobs'], 'RPC jobs already active')
         require(not rpc.call('launch.active.list', {'game': APP})[
                 'launches'], 'Amethyst managed game launch active')
-        game = rpc.call('games.get', {'game': APP, 'allow_cached': False})[
-            'game']
+        game = rpc.get_game(APP)
         require(game['configured'] and Path(game['game_path']).resolve(
         ) == self.game, 'RPC game path does not match discovered Steam game')
-        profiles = rpc.call('profiles.list', {'game': APP, 'allow_cached': False})[
-            'profiles']
+        profiles = rpc.list_profiles(APP)
         byname = {profile['name']: profile for profile in profiles}
         require(self.args.profile in byname,
                 'Target profile absent; select an existing --profile')
@@ -996,8 +341,7 @@ class ManagedRemoval:
             'is_group'), 'Profile groups are not supported')
         rows = {}
         for profile in byname:
-            rows[profile] = rpc.call(
-                'mods.list', {'game': APP, 'profile': profile, 'allow_cached': False})['mods']
+            rows[profile] = rpc.list_mods(APP, profile)
         return game, rows
 
     @staticmethod
@@ -1058,7 +402,7 @@ class ManagedRemoval:
         require(not active or deployed == target,
                 'Another profile is deployed; restore it or select the correct --profile before removal')
         # Inventory resolution is intentionally allowed to fail on a busy filegraph.
-        plugins = self.rpc.job('plugins.list.start', self.scope)
+        plugins = self.rpc.list_plugins(self.scope)
         LOG.debug('Plugin inventory for removal: %s',
                   json.dumps(plugins, ensure_ascii=False))
         require(isinstance(plugins.get('plugins'), list),
@@ -1088,24 +432,20 @@ class ManagedRemoval:
                 'Amethyst state changed since preview; rerun uninstall')
         name, path, enabled, plugin, active, _ = plan
         if plugin:
-            self.rpc.job('plugins.set_enabled.start', {
-                         **self.scope, 'changes': [{'name': plugin, 'enabled': False}]})
+            self.rpc.set_plugins_enabled(self.scope, [{'name': plugin, 'enabled': False}])
         if active:
             closed_processes()
-            self.rpc.job('restore.start', self.scope)
+            self.rpc.restore(self.scope)
         if enabled:
-            self.rpc.job('mods.set_enabled.start', {
-                         **self.scope, 'changes': [{'name': name, 'enabled': False}]})
+            self.rpc.set_mods_enabled(self.scope, [{'name': name, 'enabled': False}])
         self.rpc.job('mods.remove.start', {
                      **self.scope, 'mods': [name], 'confirm': True})
-        remaining = self.rpc.call(
-            'mods.list', {**self.scope, 'allow_cached': False})['mods']
+        remaining = self.rpc.list_mods(APP, self.args.profile)
         require(not any(row.get('kind') == 'mod' and row['name'] == name for row in remaining),
                 'Amethyst still lists the removed mod; inspect its job history')
         if active:
             closed_processes()
-            self.rpc.job('deploy.start', {
-                         **self.scope, 'options': {'backup': False, 'root_folder_enabled': True}})
+            self.rpc.deploy(self.scope, {'backup': False, 'root_folder_enabled': True})
         require(not (self.game / CLIENT).exists(),
                 'Client still exists in game directory after managed removal; inspect Amethyst before retrying')
         LOG.info('Removed "%s" through Amethyst.', name)
@@ -1130,7 +470,7 @@ def uninstall(game, pfx, a):
             # catch profile-specific mods that the shared staging scan misses.
             command = shlex.split(a.amethyst_cli)
             require(command, 'Empty CLI command')
-            rpc = stack.enter_context(RPC(command, job_timeout=a.job_timeout))
+            rpc = stack.enter_context(Amethyst(command, job_timeout=a.job_timeout))
             removal = ManagedRemoval(rpc, game, staging, a, names)
             managed_plan = removal.plan()
             require(not (a.manual_client and managed_plan),
@@ -1384,11 +724,6 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
 
 # ---- Confirmation and optional backups ----
 
-def confirm(prompt, default=False):
-    answer = input(prompt + (' [Y/n] ' if default else ' [y/N] ')).strip().lower()
-    return (default and answer not in ('n', 'no')) or (not default and answer in ('y', 'yes'))
-
-
 def confirm_overridable(arg, prompt, destructive=False, default=False):
     required_flags = ("yes", "destructive") if destructive else ("yes",)
     if all((getattr(arg, flag) for flag in required_flags)):
@@ -1401,81 +736,17 @@ def confirm_overridable(arg, prompt, destructive=False, default=False):
 
 
 def backup_selection(a, pfx, paths):
-    # Only files in the action's removal/replacement plan; no hidden additions.
-    return sorted({p for p in paths if p.is_file()
-                   and (p.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
-                   and (p.name != 'characters.json' or BACKUP_CHARACTER_DATA)})
+    return backup_module.backup_selection(
+        paths,
+        include_template_saves=BACKUP_TEMPLATE_SAVES,
+        include_character_data=BACKUP_CHARACTER_DATA
+    )
 
 
 def backup_files(a, game, pfx, paths):
-    # Opt-in, private ZIP. No manager databases, unrelated saves or credentials
-    # from other apps. May include Constellation login credentials.
-    root = (a.backup_dir or Path(os.environ.get('XDG_STATE_HOME', str(Path.home(
-    )/'.local/state')))/'constellation-installer/backups').expanduser().resolve()
-    paths = backup_selection(a, pfx, paths)
-    root.mkdir(parents=True, exist_ok=True)
-    manifest = []
-    # Keep incomplete archives private and unpublished; verify their contents
-    # before atomically publishing a uniquely named .zip in the same directory.
-    with tempfile.NamedTemporaryFile(prefix='.constellation-', suffix='.tmp', dir=root, delete=False) as f:
-        temp = Path(f.name)
-    dest = root/(temp.name[1:-4]+'.zip')
-    try:
-        with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
-            for path in paths:
-                require(path.resolve() == path and path.is_file(
-                ) and not path.is_symlink(), f'Unsafe backup source: {path}')
-                if path.is_relative_to(pfx):
-                    rel = Path('prefix')/path.relative_to(pfx)
-                elif path.is_relative_to(game):
-                    rel = Path('game')/path.relative_to(game)
-                else:
-                    raise ValueError(
-                        f'Backup source outside installation: {path}')
-                name = rel.as_posix()
-                expected = sha(path)
-                info = zipfile.ZipInfo.from_file(
-                    path, name, strict_timestamps=False)
-                info.create_system = 3  # Unix file permissions
-                info.external_attr = 0o100600 << 16
-                info.compress_type = zipfile.ZIP_DEFLATED
-                digest = hashlib.sha256()
-                with path.open('rb') as inp, z.open(info, 'w', force_zip64=True) as out:
-                    for chunk in iter(lambda: inp.read(1024*1024), b''):
-                        digest.update(chunk)
-                        out.write(chunk)
-                require(digest.hexdigest().upper() == expected and sha(
-                    path) == expected, f'Backup source changed: {path}')
-                manifest.append(
-                    {'source': str(path), 'backup': name, 'sha256': expected})
-            info = zipfile.ZipInfo('backup-manifest.json')
-            info.create_system = 3
-            info.external_attr = 0o100600 << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            z.writestr(
-                info, (json.dumps({'files': manifest}, indent=2)+'\n').encode())
-        with zipfile.ZipFile(temp) as z:
-            require(len(z.namelist()) == len(manifest)+1 and set(z.namelist()) ==
-                    {e['backup'] for e in manifest} | {'backup-manifest.json'}, 'Unexpected backup archive contents')
-            require(json.loads(z.read('backup-manifest.json')) ==
-                    {'files': manifest}, 'Backup manifest verification failed')
-            for entry in manifest:
-                digest = hashlib.sha256()
-                with z.open(entry['backup']) as f:
-                    for chunk in iter(lambda: f.read(1024*1024), b''):
-                        digest.update(chunk)
-                require(digest.hexdigest().upper(
-                ) == entry['sha256'], f'Backup verification failed: {entry["backup"]}')
-        os.chmod(temp, 0o600)
-        with temp.open('rb') as f:
-            os.fsync(f.fileno())
-        require(not dest.exists() and not dest.is_symlink(),
-                f'Backup destination exists: {dest}')
-        os.replace(temp, dest)
-    finally:
-        temp.unlink(missing_ok=True)
-    LOG.info('Backup complete: %s (may contain login credentials; do not share)', dest)
-    return dest
+    return backup_module.backup_files(
+        game, pfx, backup_selection(a, pfx, paths), backup_dir=a.backup_dir
+    )
 
 
 # ---- Logging and terminal presentation ----
@@ -1730,159 +1001,14 @@ def dependency_check(game, pfx, version, mods=None):
 # ---- Command-line wizard and managed installation ----
 
 def amethyst_main():
-    p = argparse.ArgumentParser(
-        description='Experimental Constellation installer using Amethyst protocol v1')
-    p.add_argument('--version', action='version',
-                   version=f'Constellation Linux Installer v{INSTALLER_VERSION}')
-    p.add_argument('--amethyst', action='store_true',
-                   help='Use Amethyst backend (managed uninstall is detected automatically)')
-    group = p.add_mutually_exclusive_group()
-    group.add_argument('--check', action='store_true')
-    group.add_argument('--install', action='store_true')
-    group.add_argument('--uninstall', action='store_true')
-    p.add_argument('--manual-client', action='store_true',
-                   help='Standalone client installation; no Amethyst-owned Constellation files')
-    p.add_argument('--dry-run', action='store_true',
-                   help='Preview uninstall or purge without removing files')
-    p.add_argument('--adopt-existing', action='store_true',
-                   help='Uninstall: additionally include untracked files verified against available archive files')
-    p.add_argument('--log', type=Path,
-                   help='Write diagnostics to this path instead of the default log directory')
-    p.add_argument('--steam-root', type=Path)
-    p.add_argument('--steam-account',
-                   help='Steam userdata account directory ID (for optional offline launch options edit)')
-    p.add_argument('--set-steam-launch-options', action='store_true',
-                   help='Opt in to offline Steam launch options replacement with automatic backup; fallback to manual if unavailable')
-    p.add_argument('--game', type=Path)
-    p.add_argument('--prefix', type=Path)
-    p.add_argument('--archive', type=Path,
-                   default=Path(__file__).absolute().parent)
-    p.add_argument('--game-version',
-                   help='Override required Starfield version if release cannot be detected')
-    p.add_argument('--profile', default='default')
-    p.add_argument('--mod-name',
-                   help='Explicit existing mod name or name for a new mod')
-    p.add_argument('--amethyst-config', type=Path,
-                   help='Amethyst config root, containing games/Starfield/paths.json')
-    p.add_argument('--amethyst-cli', default='amethyst-mod-manager-cli',
-                   help='CLI command, shell-style quoted arguments permitted')
-    p.add_argument('--with-ncrypt', action='store_true',
-                   help='Explicitly install the legacy NCrypt backport and print its override (optional bundle required)')
-    p.add_argument('--update', action='store_true',
-                   help='Permit replacement of the selected existing mod and launcher/receipt')
-    p.add_argument('--allow-shared-update', action='store_true',
-                   help='Permit replacement of a mod also referenced by another profile')
-    p.add_argument('--wizard', action='store_true',
-                   help='Interactive action selection if no action is supplied')
-    p.add_argument('--purge', action='store_true',
-                   help='Purge selected Constellation data and login settings; independent of --uninstall')
-    p.add_argument('--backup', action='store_true',
-                   help='Opt-in private ZIP backup of application files before changes (not Amethyst mods)')
-    p.add_argument('--backup-dir', type=Path,
-                   help='Parent directory for opt-in backups')
-    p.add_argument('--destructive', action='store_true',
-                   help='With --yes, explicitly authorize replacement/removal/purge without prompts')
-    p.add_argument('--yes', action='store_true')
-    p.add_argument('--job-timeout', type=int, default=900)
-    a = p.parse_args()
-
+    a = cli.parse_args(Path(__file__).absolute().parent, INSTALLER_VERSION)
     setup_log(a)
-    if not (a.check or a.install or a.uninstall or a.purge):
-        if sys.stdin.isatty() and not a.yes:
-            a.wizard = True
-            print(
-                f"Constellation Linux Installer — experimental v{INSTALLER_VERSION}\n"
-                "\n"
-                "Selecting an action does not install or remove anything.\n"
-                "Planned changes will always be listed before confirmation.\n"
-                "\n"
-                "1. Check prerequisites\n"
-                "2. Install / update\n"
-                "3. Uninstall Constellation\n"
-                "4. Purge Constellation data (keep installed mod and launcher)\n"
-                "0. Exit")
-            choice = input('Select [1]: ').strip() or '1'
-            require(choice in ('0', '1', '2', '3', '4'), 'Invalid selection')
-            if choice == '0':
-                return 0
-            a.check = choice == '1'
-            a.install = choice == '2'
-            a.uninstall = choice == '3'
-            a.purge = choice == '4'
+    if not cli.select_action(a, INSTALLER_VERSION, confirm, require):
+        return 0
+    LOG.debug('Mode: %s', cli.action_name(a))
+    cli.validate_args(a, require)
 
-            if a.uninstall or a.purge:
-                if a.uninstall and not a.adopt_existing:
-                    print(
-                        "The launcher and its known self-update artifacts are included automatically.\n"
-                        "Other untracked files require exact archive matches.\n"
-                        "Managed mods are removed separately through Amethyst.")
-                    a.adopt_existing = confirm("Include previously installed, untracked Constellation files?",
-                                               default=False)
-            else:
-                if not (a.amethyst or a.manual_client):
-                    a.amethyst = confirm('Use Amethyst?', default=True)
-                    a.manual_client = not a.amethyst and a.install
-                if a.install and not a.update:
-                    a.update = confirm('Allow replacement if files differ (separate confirmation follows)?',
-                                       default=True)
-
-        else:
-            a.check = True
-    LOG.debug('Mode: %s', (
-        'INSTALL' if a.install else
-        'UNINSTALL + PURGE' if a.uninstall and a.purge else
-        'UNINSTALL' if a.uninstall else
-        'PURGE' if a.purge else
-        'CHECK'
-    ))
-
-    # Check argument relationships
-    require(not a.set_steam_launch_options or a.install,
-            '--set-steam-launch-options requires installation')
-    require(not a.steam_account or (a.steam_account.isascii(
-    ) and a.steam_account.isdecimal()), 'Expected numeric Steam userdata account ID')
-    require(not a.purge or not (a.check or a.install),
-            '--purge cannot be combined with --check or --install')
-    require(not a.backup_dir or a.backup, '--backup-dir requires --backup')
-    require(not a.destructive or a.yes,
-            '--destructive requires --yes')
-    require(not (a.amethyst and a.manual_client), 'Choose one backend')
-    require(not a.dry_run or a.uninstall or a.purge,
-            '--dry-run requires --uninstall or --purge')
-    require(not a.adopt_existing or a.uninstall,
-            '--adopt-existing requires --uninstall')
-    require(not a.with_ncrypt or not (a.uninstall or a.purge),
-            '--with-ncrypt is only for installation or checks')
-    require(not (a.uninstall or a.purge) or not a.update,
-            'Removal cannot be combined with --update')
-    require(a.job_timeout > 0, 'Job timeout must be positive')
-    require(not a.allow_shared_update or a.update,
-            '--allow-shared-update requires --update')
-
-    # Discover Starfield path
-    games, libs = discover(a.steam_root)
-    game = a.game.expanduser().resolve() if a.game else next(
-        iter(games)) if len(games) == 1 else None
-    require(game is not None and (game/'Starfield.exe').is_file(),
-            f'Cannot uniquely discover Starfield: {list(games)}; specify --game')
-    LOG.debug('Selected Starfield path (%s): %s',
-              '--game override' if a.game else 'Steam app manifest', game)
-    preferred = games.get(game, game.parent.parent.parent)
-    LOG.debug('Preferred Steam library for prefix discovery: %s', preferred)
-
-    # Discover Proton prefix
-    candidates = sorted({(lib/'steamapps/compatdata'/APP/'pfx').resolve() for lib in libs |
-                        {preferred} if (lib/'steamapps/compatdata'/APP/'pfx/system.reg').is_file()})
-    for lib in sorted(libs | {preferred}):
-        marker = lib/'steamapps/compatdata'/APP/'pfx/system.reg'
-        LOG.debug('Proton prefix candidate from Steam library %s: %s (system.reg exists=%s)',
-                  lib, marker.parent, marker.is_file())
-    pfx = a.prefix.expanduser().resolve() if a.prefix else candidates[0] if len(
-        candidates) == 1 else None
-    require(pfx is not None and (pfx/'system.reg').is_file(),
-            'Cannot uniquely discover initialized Proton prefix; specify --prefix')
-    LOG.debug('Selected Proton prefix (%s): %s',
-              '--prefix override' if a.prefix else 'Steam library compatdata with system.reg', pfx)
+    game, pfx = steam.discover_installation(a.steam_root, a.game, a.prefix)
 
     # We have all installation for uninstallation or manual installation
     if a.uninstall or a.purge:
@@ -1918,7 +1044,7 @@ def amethyst_main():
         archive, game, pfx, files, a.update, a.with_ncrypt)
     command = shlex.split(a.amethyst_cli)
     require(bool(command), 'Empty CLI command')
-    with RPC(command, job_timeout=a.job_timeout) as rpc:
+    with Amethyst(command, job_timeout=a.job_timeout) as rpc:
         hs = rpc.call('system.handshake', {'protocol_version': 1, 'client': {
                       'name': 'Constellation Linux Installer'}})
         require(hs['protocol']['version'] == 1,
@@ -1934,13 +1060,12 @@ def amethyst_main():
                 'jobs'], 'RPC jobs already active')
         require(not rpc.call('launch.active.list', {'game': APP})[
                 'launches'], 'Amethyst managed game launch active')
-        g = rpc.call('games.get', {'game': APP, 'allow_cached': False})['game']
+        g = rpc.get_game(APP)
         LOG.debug('Amethyst games.get reported game_path=%s; configured=%s', g.get(
             'game_path'), g.get('configured'))
         require(g['configured'] and Path(g['game_path']).resolve() ==
                 game, 'RPC game path does not match discovered Steam game')
-        profiles = rpc.call('profiles.list', {'game': APP, 'allow_cached': False})[
-            'profiles']
+        profiles = rpc.list_profiles(APP)
         byname = {x['name']: x for x in profiles}
         exists = a.profile in byname
         require(
@@ -1954,7 +1079,7 @@ def amethyst_main():
             'game_path', '')).resolve() == game, f'Starfield version {ver.get("version")} is not supported (needs {version})')
 
         def mods(profile):
-            return rpc.call('mods.list', {'game': APP, 'profile': profile, 'allow_cached': False})['mods']
+            return rpc.list_mods(APP, profile)
         current = mods(base)
         dependency_check(game, pfx, version, current)
         possible = [x for x in current if x.get(
@@ -2040,15 +1165,13 @@ def amethyst_main():
         if a.backup and backup:
             backup_files(a, game, pfx, backup)
         # Do not acquire or hold the lock during RPC. The manager owns it.
-        fresh = rpc.call('games.get', {'game': APP, 'allow_cached': False})[
-            'game']
+        fresh = rpc.get_game(APP)
         require((fresh.get('deploy_active'), fresh.get('last_deployed_profile')) == (g.get(
             'deploy_active'), g.get('last_deployed_profile')), 'Deployment changed after preflight; rerun checks')
         if g.get('deploy_active'):
             closed_processes()
             probe_lock(staging)
-            rpc.job('restore.start', {'game': APP,
-                    'profile': g['last_deployed_profile']})
+            rpc.restore({'game': APP, 'profile': g['last_deployed_profile']})
         scope = {'game': APP, 'profile': a.profile}
         if not same:
             client_zip = make_archive(files)
@@ -2066,15 +1189,12 @@ def amethyst_main():
                                     **scope, 'mods': [name]})
             requirement_summary(requirements)
         if not row.get('enabled'):
-            rpc.job('mods.set_enabled.start', {
-                    **scope, 'changes': [{'name': name, 'enabled': True}]})
+            rpc.set_mods_enabled(scope, [{'name': name, 'enabled': True}])
         # Let the API validate the plugin name; inventory first for diagnosis.
-        rpc.job('plugins.list.start', scope)
-        rpc.job('plugins.set_enabled.start', {
-                **scope, 'changes': [{'name': 'ConstellationMP.esm', 'enabled': True}]})
+        rpc.list_plugins(scope)
+        rpc.set_plugins_enabled(scope, [{'name': 'ConstellationMP.esm', 'enabled': True}])
         closed_processes()
-        rpc.job('deploy.start', {
-                **scope, 'options': {'backup': False, 'root_folder_enabled': True}})
+        rpc.deploy(scope, {'backup': False, 'root_folder_enabled': True})
         missing = verify_payload(files, game)
         require(not missing, 'Deployment hash mismatch/missing: ' +
                 ', '.join(missing))
@@ -2099,6 +1219,17 @@ def amethyst_main():
 if __name__ == '__main__':
     try:
         sys.exit(amethyst_main())
+    except (ReplacementRequired, GameSelectionRequired, PrefixSelectionRequired,
+            GameVersionRequired, AmethystConfigurationRequired) as exc:
+        hints = {
+            ReplacementRequired: 'Use --update to authorize replacement.',
+            GameSelectionRequired: 'Specify --game.',
+            PrefixSelectionRequired: 'Specify --prefix.',
+            GameVersionRequired: 'Specify --game-version.',
+            AmethystConfigurationRequired: 'Specify --amethyst-config.',
+        }
+        LOG.error('%s. %s', exc, hints[type(exc)])
+        sys.exit(2)
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, KeyboardInterrupt, EOFError) as e:
         LOG.error('%s', e)
         LOG.debug('Failure details', exc_info=True)
@@ -2107,3 +1238,4 @@ if __name__ == '__main__':
         sys.exit(2)
     finally:
         finish_log()
+
