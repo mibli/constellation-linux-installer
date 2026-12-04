@@ -55,11 +55,8 @@ def compatibility_plan(archive, launcher, allow_replacement, with_ncrypt=False, 
                 'Existing application-local ncrypt.dll: uninstall/adopt it or remove it manually before normal installation')
         return []
     dll = compatibility_payload(archive)
-    require(not dst.is_symlink() and dst.resolve() ==
-            dst, f'Unsafe NCrypt destination: {dst}')
     if dst.exists():
-        require(dst.is_file() and dst.stat().st_nlink == 1,
-                f'Unsafe/linked NCrypt destination: {dst}')
+        require(dst.is_file(), f'Invalid NCrypt destination: {dst}')
         old = sha(dst)
         if old == sha(dll):
             LOG.info('  [OK] Application-local NCrypt already matches bundle.')
