@@ -7,11 +7,11 @@ release separately, extract it, and deploy the overlay into that release.
 
 ## Current release
 
-Installer v13 targets the updated upstream launcher, which no longer requires
+Installer v14 targets the updated upstream launcher, which no longer requires
 our NCrypt backport or PowerShell updater compatibility. The standard path
 ships no custom DLL, does not require PowerShell or Protontricks for updater
 support, and does not add an NCrypt override. The updated upstream launcher
-has not yet been integration-tested with v13; the legacy fix remains available
+has not yet been integration-tested with v14; the legacy fix remains available
 for older releases only.
 
 ## Deploy the overlay
@@ -91,7 +91,7 @@ override by itself. To enable it, invoke the deployed installer explicitly:
 ```
 
 The old PowerShell-based updater required separate PowerShell compatibility;
-that historical requirement is not checked or installed by v13. Do not use
+that historical requirement is not checked or installed by v14. Do not use
 the backport for the current upstream launcher unless independently needed.
 When redistributing the Wine DLL, preserve copyright notices and LGPL terms
 and provide access to the corresponding source as required by the license.
@@ -105,6 +105,12 @@ bash -n deploy.sh
 
 These tests use temporary directories and do not touch Steam or Amethyst.
 Full installation, update and removal still require integration testing on an
-actual system. The installer does not edit Steam settings, modify the Wine
-registry, or install dependencies automatically. The deploy script updates
+actual system. Steam launch options can optionally be replaced during
+installation, only while Steam is closed. The wizard asks before replacement;
+CLI installations require `--set-steam-launch-options`. Previous options are
+saved in a private ZIP, and ambiguous/unsafe configurations fall back to
+manual instructions. No CEF debugging is required. Uninstallation does not
+edit Steam configuration; restoration is manual. See [README-LINUX.md](README-LINUX.md).
+The installer does not modify the Wine registry or install dependencies
+automatically. The deploy script updates
 individual overlay files atomically, not the entire overlay as a transaction.

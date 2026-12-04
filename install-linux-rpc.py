@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Experimental Constellation installer for Steam/Proton. Python 3.9+.
 Default: interactive wizard on a terminal; otherwise checks (diagnostic log only).
-No downloads, registry edits or Steam config edits.
+No downloads or registry edits. Steam config edits are optional and offline only.
 """
 import argparse
 import datetime
@@ -30,7 +30,7 @@ BACKUP_TEMPLATE_SAVES = False
 PURGE_TEMPLATE_SAVES = True
 BACKUP_CHARACTER_DATA = False
 PURGE_CHARACTER_DATA = False
-INSTALLER_VERSION = '13'
+INSTALLER_VERSION = '14'
 APP = '1716740'
 CLIENT = Path('Data/SFSE/Plugins/ConstellationClient.dll')
 # Release-independent dependency definition; Nexus identifiers are useful for
@@ -514,6 +514,211 @@ def launch_options(launcher, with_ncrypt=False):
     return override+'env -u DOTNET_ROOT -u DOTNET_BUNDLE_EXTRACT_BASE_DIR bash -c '+shlex.quote(code)+' -- %command%'
 
 
+# ---- Optional offline Steam launch options ----
+
+def steam_running():
+    """Conservative process snapshot; Steam must stay closed during the edit."""
+    names = {b'steam', b'steam.exe', b'steam.sh', b'steamwebhelper', b'steamwebhelper.exe',
+             b'steam-runtime-launcher-service'}
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            comm = (proc/'comm').read_bytes().strip().lower()
+            args = (proc/'cmdline').read_bytes().split(b'\0')
+            basenames = {arg.rsplit(b'/', 1)[-1].lower() for arg in args[:2]}
+            if comm in names or comm == b'steam-runtime-l' or basenames & names:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Unreadable same-user process: cannot establish safe offline state.
+            return True
+    return False
+
+
+def steam_config_path(a):
+    home = Path.home()
+    roots = [a.steam_root] if a.steam_root else [home/'.steam/steam', home/'.steam/root',
+        Path(os.environ.get('XDG_DATA_HOME', str(home/'.local/share')))/'Steam',
+        home/'.var/app/com.valvesoftware.Steam/data/Steam',
+        home/'.var/app/com.valvesoftware.Steam/.local/share/Steam']
+    paths = set()
+    for root in {p.expanduser().resolve() for p in roots}:
+        for path in (root/'userdata').glob('*/config/localconfig.vdf'):
+            account = path.parent.parent.name
+            if not account.isascii() or not account.isdecimal() or account == '0':
+                continue
+            if a.steam_account and account != a.steam_account:
+                continue
+            if path.is_file():
+                paths.add(path)
+    require(len(paths) == 1, 'Cannot uniquely select Steam user config; use --steam-root / --steam-account ACCOUNT_ID or configure manually')
+    return paths.pop()
+
+
+def steam_config_snapshot(path):
+    require(path.resolve() == path and not path.is_symlink(), 'Unsafe Steam config path')
+    with path.open('rb') as f:
+        st = os.fstat(f.fileno())
+        require(st.st_uid == os.getuid() and st.st_nlink == 1, 'Steam config is not an exclusively owned file')
+        raw = f.read()
+        end = os.fstat(f.fileno())
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_mode, s.st_uid, s.st_gid, s.st_nlink)
+    require(identity(st) == identity(end) == identity(path.stat()), 'Steam config changed while reading')
+    return raw, identity(st)
+
+
+def steam_vdf_launch_options(raw, options):
+    """Return old value (None=absent) and new bytes; edit only the exact app key.
+
+    Reject unknown syntax, duplicate keys on the selected path and missing app
+    sections instead of rewriting the document or inventing a Steam account.
+    """
+    text = raw.decode('utf-8-sig')
+    bom = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
+    pattern = re.compile(r'\s+|//[^\r\n]*|"(?:\\.|[^"\\])*"|[{}]')
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        match = pattern.match(text, pos)
+        require(match is not None, 'Unsupported Steam VDF syntax; configure manually')
+        s = match.group()
+        if not s.isspace() and not s.startswith('//'):
+            tokens.append((s, match.start(), match.end()))
+        pos = match.end()
+    index = 0
+    def decode(s):
+        return re.sub(r'\\([\\"])', r'\1', s[1:-1])
+    def obj(nested=False):
+        nonlocal index
+        rows = []
+        while index < len(tokens):
+            key = tokens[index]; index += 1
+            if key[0] == '}':
+                require(nested, 'Unexpected closing Steam VDF brace')
+                return rows, key[1]
+            require(key[0].startswith('"') and index < len(tokens), 'Invalid Steam VDF key')
+            val = tokens[index]; index += 1
+            if val[0] == '{':
+                rows.append((decode(key[0]), obj(True), key, val))
+            else:
+                require(val[0].startswith('"'), 'Invalid Steam VDF value')
+                rows.append((decode(key[0]), decode(val[0]), key, val))
+        require(not nested, 'Unclosed Steam VDF object')
+        return rows, len(text)
+    rows, _ = obj()
+    for name in ('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', APP):
+        found = [row for row in rows if row[0].casefold() == name.casefold()]
+        require(len(found) == 1 and isinstance(found[0][1], tuple), f'Missing or ambiguous Steam VDF section: {name}')
+        rows, close = found[0][1]
+    found = [row for row in rows if row[0].casefold() == 'launchoptions']
+    require(len(found) <= 1 and (not found or isinstance(found[0][1], str)), 'Ambiguous Steam LaunchOptions')
+    quoted = '"' + options.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    old = found[0][1] if found else None
+    if old == options:
+        return old, raw
+    if found:
+        _, _, _, val = found[0]
+        new = text[:val[1]] + quoted + text[val[2]:]
+    else:
+        # Insert before the closing brace, preserving every existing byte.
+        newline = '\r\n' if '\r\n' in text else '\n'
+        line_start = text.rfind('\n', 0, close) + 1
+        indent = text[line_start:close]
+        if indent.strip():
+            new = text[:close] + newline + '\t"LaunchOptions"\t\t' + quoted + newline + text[close:]
+        else:
+            new = text[:line_start] + indent + '\t"LaunchOptions"\t\t' + quoted + newline + text[line_start:]
+    return old, bom + new.encode('utf-8')
+
+
+def steam_options_plan(a, launcher):
+    if not a.install or not (a.wizard or a.set_steam_launch_options):
+        return None
+    if steam_running():
+        LOG.info('\nSteam is running. Launch options will need to be set manually.\n')
+        return None
+    try:
+        path = steam_config_path(a)
+        snapshot = steam_config_snapshot(path)
+        options = launch_options(launcher, a.with_ncrypt)
+        old, new = steam_vdf_launch_options(snapshot[0], options)
+    except (OSError, ValueError, RecursionError) as exc:
+        LOG.warning('\nAutomatic Steam configuration unavailable: %s\n', exc)
+        return None
+    if new == snapshot[0]:
+        LOG.info('\nSteam launch options already match for account %s.\n', path.parent.parent.name)
+        return (path, snapshot, old, new, options)
+    LOG.info('\nOptional Steam launch options change — account %s', path.parent.parent.name)
+    # Old options may contain private values; don't write them to diagnostics.
+    if sys.stdin.isatty():
+        print('Current:  '+(repr(old) if old is not None else '(not set)'))
+    LOG.info('Proposed: %s\nPrevious options will be backed up automatically. Keep Steam closed.\n', options)
+    if not a.set_steam_launch_options:
+        if not sys.stdin.isatty() or input('Replace Steam launch options automatically? [y/N] ').strip().lower() not in ('y', 'yes'):
+            return None
+    return (path, snapshot, old, new, options)
+
+
+def backup_steam_options(path, old, options):
+    root = Path(os.environ.get('XDG_STATE_HOME', str(Path.home()/'.local/state'))).expanduser().resolve()/'constellation-installer/backups'
+    root.mkdir(parents=True, exist_ok=True)
+    data = {'schema': 1, 'appid': APP, 'steam_account_id': path.parent.parent.name,
+            'config': str(path), 'original': {'present': old is not None, 'value': old},
+            'replacement': options}
+    with tempfile.NamedTemporaryFile(prefix='.steam-launch-options-', suffix='.tmp', dir=root, delete=False) as f:
+        temp = Path(f.name)
+    dest = root/(temp.name[1:-4]+'.zip')
+    try:
+        with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED) as z:
+            info = zipfile.ZipInfo('steam-launch-options.json')
+            info.create_system = 3
+            info.external_attr = 0o100600 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, (json.dumps(data, indent=2)+'\n').encode())
+        with zipfile.ZipFile(temp) as z:
+            require(z.testzip() is None and json.loads(z.read('steam-launch-options.json')) == data, 'Steam options backup verification failed')
+        with temp.open('rb') as f:
+            os.fsync(f.fileno())
+        require(not dest.exists() and not dest.is_symlink(), 'Steam backup destination already exists')
+        os.replace(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
+    LOG.info('\nPrevious Steam launch options backed up to:\n  %s\n  Keep this private; launch arguments may contain sensitive values.\n', dest)
+    return dest
+
+
+def finish_steam_options(a, launcher, plan):
+    options = launch_options(launcher, a.with_ncrypt)
+    if plan is not None:
+        path, snapshot, old, new, desired = plan
+        try:
+            require(not steam_running(), 'Steam started after the preview')
+            require(steam_config_snapshot(path) == snapshot, 'Steam config changed after the preview')
+            require(desired == options, 'Launch options changed after the preview')
+            if new != snapshot[0]:
+                backup_steam_options(path, old, options)
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                    temp = Path(f.name)
+                    try:
+                        f.write(new)
+                        # Preserve original mode and group; refuse if not possible.
+                        os.fchown(f.fileno(), -1, snapshot[1][7])
+                        os.fchmod(f.fileno(), snapshot[1][5] & 0o777)
+                        f.flush()
+                        os.fsync(f.fileno())
+                        require(steam_config_snapshot(path) == snapshot and not steam_running(), 'Steam or its config changed before replacement')
+                        os.replace(temp, path)
+                    finally:
+                        temp.unlink(missing_ok=True)
+            LOG.info('\nSteam launch options configured for account %s.\n', path.parent.parent.name)
+            return
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            LOG.warning('\nSteam configuration was not completed: %s\n', exc)
+    LOG.info('\n%s\nACTION REQUIRED — Steam launch options\n\nSteam > Starfield > Properties > Launch Options\nReplace the existing options with:\n\n%s\n\n%s\n', '='*64, options, '='*64)
+
+
 # ---- Local launcher, saves and ownership manifest ----
 
 def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
@@ -945,7 +1150,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
             LOG.info('Installed launcher, client and installation receipt are preserved.')
     LOG.info('Dependencies, unrelated saves and other Amethyst mods are preserved.')
     if a.uninstall:
-        LOG.info('Remove Steam launch options manually. Shared prefix dependencies are retained.')
+        LOG.info('\nACTION REQUIRED — Restore or remove Steam launch options manually. Shared prefix dependencies are retained.\n')
         if managed_plan:
             name, path, enabled, plugin, active, _ = managed_plan
             LOG.info('\nAmethyst — profile: %s', a.profile)
@@ -1207,6 +1412,7 @@ def standalone(a, archive, game, pfx, files, version):
         LOG.info('\nPreflight passed. No installation changes made.')
         return 0
     require(a.manual_client, 'Standalone installation requires --manual-client')
+    steam_plan = steam_options_plan(a, launcher)
     backup = backup_selection(a, pfx, [dst for dst, _, _, old in plan if old is not None])
     if backup:
         preview_group('Optional backup — files included', backup)
@@ -1222,8 +1428,8 @@ def standalone(a, archive, game, pfx, files, version):
         if a.backup and backup:
             backup_files(a, game, pfx, backup)
         apply_common(plan, pfx, game, manual=True)
-    LOG.info('Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.')
-    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.with_ncrypt))
+    LOG.info('\nACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.\n')
+    finish_steam_options(a, launcher, steam_plan)
     return 0
 
 
@@ -1315,6 +1521,8 @@ def amethyst_main():
     p.add_argument('--adopt-existing', action='store_true', help='Uninstall: additionally include untracked files verified against available archive files')
     p.add_argument('--log', type=Path, help='Write diagnostics to this path instead of the default log directory')
     p.add_argument('--steam-root', type=Path)
+    p.add_argument('--steam-account', help='Steam userdata account directory ID (for optional offline launch options edit)')
+    p.add_argument('--set-steam-launch-options', action='store_true', help='Opt in to offline Steam launch options replacement with automatic backup; fallback to manual if unavailable')
     p.add_argument('--game', type=Path)
     p.add_argument('--prefix', type=Path)
     p.add_argument('--archive', type=Path, default=Path(__file__).absolute().parent)
@@ -1361,6 +1569,8 @@ def amethyst_main():
         else:
             a.check = True
     LOG.debug('Mode: %s', 'INSTALL' if a.install else 'UNINSTALL + PURGE' if a.uninstall and a.purge else 'UNINSTALL' if a.uninstall else 'PURGE' if a.purge else 'CHECK')
+    require(not a.set_steam_launch_options or a.install, '--set-steam-launch-options requires installation')
+    require(not a.steam_account or (a.steam_account.isascii() and a.steam_account.isdecimal()), 'Expected numeric Steam userdata account ID')
     require(not a.purge or not (a.check or a.install), '--purge cannot be combined with --check or --install')
     require(not a.backup_dir or a.backup, '--backup-dir requires --backup')
     require(not a.confirm_destructive or a.yes, '--confirm-destructive requires --yes')
@@ -1479,6 +1689,7 @@ def amethyst_main():
             LOG.info('\nPreflight passed. No installation changes made.')
             LOG.debug('Amethyst may maintain its own job history.')
             return 0
+        steam_plan = steam_options_plan(a, launcher)
         if replace or any(old is not None for _, _, _, old in plan):
             LOG.warning('Replacement is permanent. Amethyst mods are not included in the installer backup.')
         backup = backup_selection(a, pfx, [dst for dst, _, _, old in plan if old is not None])
@@ -1529,8 +1740,8 @@ def amethyst_main():
         probe_lock(staging)
         apply_common(plan, pfx, game)
         LOG.info('Installation completed. Amethyst owns client deployment; use it for updates/removal.')
-    LOG.info('\nSteam > Starfield > Properties > Launch Options (copy manually):\n%s', launch_options(launcher, a.with_ncrypt))
-    LOG.info('Remove launch options before single-player. Do not use launcher update/uninstall on Amethyst-owned files.')
+    finish_steam_options(a, launcher, steam_plan)
+    LOG.info('\nRemove launch options before single-player. Do not use launcher update/uninstall on Amethyst-owned files.\n')
     return 0
 
 

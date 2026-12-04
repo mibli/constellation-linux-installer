@@ -1,4 +1,4 @@
-# Constellation Linux installer v13
+# Constellation Linux installer v14
 
 For the updated Project Constellation launcher on Steam/Proton. The standard
 installation requires neither the experimental NCrypt DLL nor the old
@@ -34,11 +34,41 @@ For a managed installation, use `--install --amethyst`; for a standalone
 installation, use `--install --manual-client`. Standalone plugin activation
 is manual. Use `--profile NAME` for a non-default Amethyst profile.
 
-Copy the Steam launch options printed at the end of installation into
-Starfield's properties manually. Remove the old NCrypt override if migrating
-from a previous installer; preserve other unrelated overrides/settings as
-appropriate. The installer does not edit Steam configuration or the registry,
-install dependencies, or download them automatically.
+### Steam launch options
+
+If Steam is completely closed, the installation wizard offers an optional
+replacement of Starfield's launch options. For explicit CLI installations,
+opt in with `--set-steam-launch-options`, for example:
+
+```bash
+python3 install-linux-rpc.py --install --amethyst --set-steam-launch-options
+```
+
+If multiple Steam user configurations exist, select the numeric **userdata**
+account directory ID with `--steam-account ID` (and `--steam-root PATH` if
+needed). The installer only changes the `LaunchOptions` field in the existing
+Starfield application entry; other Steam settings are not reserialized.
+
+Every actual replacement creates a private `steam-launch-options-*.zip`
+backup in `$XDG_STATE_HOME/constellation-installer/backups/` (default:
+`~/.local/state/constellation-installer/backups/`), independently of the
+optional application backup. `steam-launch-options.json` inside records the
+previous value, whether the field existed, account ID and replacement value.
+These backups may contain sensitive launch arguments. A matching existing
+command is not rewritten or backed up again.
+
+Keep Steam closed until the installer finishes. If Steam is running, its
+account/configuration cannot be safely determined, the file changes after
+preview, or the backup/edit fails, installation continues and a separate
+**ACTION REQUIRED** block prints the command to copy into Steam > Starfield >
+Properties > Launch Options. No debugging interface or additional dependency
+is required. The installer never closes Steam automatically. The replacement
+is of the entire launch-options string; merge any unrelated custom arguments
+manually if you need to keep them active. The original options remain backed up.
+
+Remove the old NCrypt override if migrating from a previous installer. The
+installer does not edit the registry, install dependencies or download them
+implicitly.
 
 ## Migrating from the experimental compatibility build
 
@@ -55,7 +85,7 @@ legacy bundle evidence. The normal install refuses to proceed if an existing
 application-local `ncrypt.dll` remains, rather than silently deleting or
 loading it. Use the old complete bundle for adoption if necessary, or inspect
 and remove the DLL manually. An already-installed PowerShell runtime and its
-wrapper are left untouched; no PowerShell requirement is checked in v13.
+wrapper are left untouched; no PowerShell requirement is checked in v14.
 
 ## Uninstall, purge and backups
 
@@ -80,7 +110,11 @@ only prevents adoption of affected untracked files. Purge-only mode retains
 installed launcher/client files; exact template-save identification needs the
 original saves, and otherwise saves are preserved. Character data is
 preserved by default. Dependencies and unrelated mods/saves are retained.
-Remove Steam launch options manually after uninstalling.
+Restore your original Steam launch options manually after uninstalling. If
+an automatic replacement was used, read `original.value` in the corresponding
+`steam-launch-options.json` backup (clear the field if it was absent). The
+installer does not automatically restore Steam options or edit them during
+uninstallation or purge.
 
 Optional backups are **private `.zip` archives** containing selected local
 files under `prefix/` or `game/` with their original relative names, and a
