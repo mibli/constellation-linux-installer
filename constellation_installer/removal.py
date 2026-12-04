@@ -304,7 +304,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
         # Snapshot current hashes and revalidate before deletion.
         for dst in sorted(mutable_launcher):
             if safe_file(dst):
-                planned.append((dst, {'sha256': sha(dst), 'kind': 'launcher'}))
+                planned.append(RemoveFile(dst, sha(dst)))
                 LOG.debug('Selected launcher lifecycle file: %s', dst)
             elif dst.exists() or dst.is_symlink():
                 LOG.warning(
@@ -321,9 +321,9 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
                 LOG.debug(
                     'KEEP (missing, modified, linked or manager-owned): %s', dst)
                 continue
-            planned.append((dst, entry))
+            planned.append(RemoveFile(dst, entry['sha256']))
         dll = launcher.parent/'ncrypt.dll'
-        if (dll.exists() or dll.is_symlink()) and not any(dll == dst for dst, _ in planned):
+        if (dll.exists() or dll.is_symlink()) and not any(dll == action.destination for action in planned):
             LOG.info('Preserving unverified/modified NCrypt DLL: %s', dll)
         if not ownership_path(pfx).exists():
             LOG.debug('No ownership manifest found.')
@@ -332,8 +332,8 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     def add_extra(path):
         require(path.resolve() == path and not path.is_symlink() and path.is_file(
         ) and path.stat().st_nlink == 1, f'Unsafe purge target: {path}')
-        if not any(path == dst for dst, _ in planned) and not any(path == dst for dst, _ in extra):
-            extra.append((path, sha(path)))
+        if not any(action.destination == path for action in planned + extra):
+            extra.append(RemoveFile(path, sha(path), forget_ownership=False))
     if a.purge:
         # Allowlist only; unknown application files are retained for review.
         for name in ('launcher-settings.json', 'cst-launch.txt') + (('characters.json',) if PURGE_CHARACTER_DATA else ()):
@@ -367,14 +367,15 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
                     add_extra(dst)
                 elif dst.exists():
                     LOG.debug('KEEP modified or unsafe template save: %s', dst)
-    selected = [dst for dst, _ in planned]+[dst for dst, _ in extra]
+    actions = planned + extra
+    selected = [action.destination for action in actions]
     LOG.info('\nPlanned changes — no installation files have been modified.')
     LOG.info('* selected for removal')
     preview_group('Launcher and self-update artifacts',
-                  [dst for dst, _ in planned if dst in mutable_launcher])
+                  [action.destination for action in planned if action.destination in mutable_launcher])
     preview_group('Other installed Constellation files', [
-                  dst for dst, _ in planned if dst not in mutable_launcher])
-    preview_group('Constellation data', [dst for dst, _ in extra])
+                  action.destination for action in planned if action.destination not in mutable_launcher])
+    preview_group('Constellation data', [action.destination for action in extra])
     retained = []
     for candidate in (launcher, config/'install-receipt.json', config/'launcher-settings.json', config/'characters.json', config/'cst-launch.txt', config/'stubs', session):
         if candidate.exists() and candidate not in selected and not any(candidate in x.parents for x in selected):
@@ -424,7 +425,11 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
             a.backup = confirm("Back up the selected removal files (excluding any listed exceptions)?", default=False)
     elif a.backup:
         LOG.info('No files eligible for backup under current policy.')
-    action = 'uninstallation and data purge' if a.uninstall and a.purge else 'uninstallation' if a.uninstall else 'purging Constellation data'
+    action = (
+        'uninstallation and data purge' if a.uninstall and a.purge else
+        'uninstallation' if a.uninstall else
+        'purging Constellation data'
+    )
     if not confirm_overridable(a, 'Do you want to continue with '+action+'?', destructive=True):
         LOG.info('Cancelled. No files or mods removed or backed up.')
         return 1
@@ -442,13 +447,6 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     closed_processes()
     with direct_manager_guard(staging_roots):
         context = LocalContext(game, pfx, data)
-        actions = [
-            RemoveFile(dst, entry['sha256']) for dst, entry in planned
-        ]
-        actions.extend(
-            RemoveFile(dst, digest, forget_ownership=False)
-            for dst, digest in extra
-        )
         if not plan_execute(actions, context):
             return 1
     LOG.info('Completed: %d local file(s) removed%s.', len(selected),
