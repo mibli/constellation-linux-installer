@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 from .. import backup, steam
 from .base import Action
+from .context import Resource
 from ..utils import require
 
 LOG = logging.getLogger('constellation')
@@ -14,6 +15,8 @@ LOG = logging.getLogger('constellation')
 
 @dataclass(frozen=True)
 class BackupFiles(Action):
+    needs = (Resource.LOCAL_FILES,)
+
     paths: Tuple[Path, ...]
     backup_dir: Optional[Path] = None
 
