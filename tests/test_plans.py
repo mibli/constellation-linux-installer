@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constellation_installer import installation, removal
 from constellation_installer.actions import (
-    ActionPlan, AlternativeAction, BackupFiles, DeployProfile, ImportMod,
+    ActionPlan, BackupFiles, DeployProfile, ImportMod,
     PrintManualLaunchOptions, RemoveFile, RemoveMod, RestoreDeployment,
     SetModEnabled, SetPluginEnabled, SetSteamLaunchOptions, VerifyClientRemoved,
     VerifyDeployment, VerifyPluginInventory, VerifyStagedPayload, WriteFile
@@ -106,8 +106,8 @@ class InstallationPlans(unittest.TestCase):
         plan = installation.make_plan(environment, replace(decisions, allow_shared_update=True))
         self.assertEqual(plan.actions[0], ImportMod(APP, 'current', 'client', PAYLOAD, replace=True))
 
-    def test_steam_alternative(self):
-        """Automatic Steam configuration includes the already-authorized manual fallback."""
+    def test_steam_configuration(self):
+        """Automatic Steam configuration is a single action with a concise preview."""
         path = Path('/steam/userdata/1/config/localconfig.vdf')
         snapshot = (b'old', ())
         environment = installation.InstallationEnvironment(
@@ -115,9 +115,9 @@ class InstallationPlans(unittest.TestCase):
             steam=SteamEnvironment(path, snapshot, 'old', b'new', OPTIONS)
         )
         automatic = SetSteamLaunchOptions(path, snapshot, 'old', b'new', OPTIONS)
-        manual = PrintManualLaunchOptions(OPTIONS)
-        self.assertEqual(installation.make_plan(environment, installation.InstallationDecisions()),
-                         ActionPlan([AlternativeAction((automatic,), (manual,))]))
+        plan = installation.make_plan(environment, installation.InstallationDecisions())
+        self.assertEqual(plan, ActionPlan([automatic]))
+        self.assertEqual(list(plan.preview()), ['1. Configure Steam launch options'])
 
 
 class RemovalPlans(unittest.TestCase):
