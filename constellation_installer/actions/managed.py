@@ -22,7 +22,7 @@ class ManagedAction(Action):
     def scope(self):
         return {'game': self.game, 'profile': self.profile}
 
-    def check(self, context, *, confirmed=False):
+    def check(self, context):
         require(context.rpc is not None and context.staging is not None,
                 'Managed action requires an open RPC session and staging path')
 
@@ -37,8 +37,8 @@ class SetModEnabled(ManagedAction):
         state = 'Enable' if self.enabled else 'Disable'
         return f'{state} mod {self.name} in profile {self.profile}'
 
-    def check(self, context, *, confirmed=False):
-        super().check(context, confirmed=confirmed)
+    def check(self, context):
+        super().check(context)
         matches = [
             row for row in context.rpc.list_mods(self.game, self.profile)
             if row.get('kind') == 'mod' and row['name'] == self.name
@@ -104,8 +104,8 @@ class ImportMod(ManagedAction):
         operation = 'Replace' if self.replace else 'Import'
         return f'{operation} mod {self.name} in profile {self.profile}'
 
-    def check(self, context, *, confirmed=False):
-        super().check(context, confirmed=confirmed)
+    def check(self, context):
+        super().check(context)
         require(bool(self.files), 'Client payload is empty')
 
     def execute(self, context):
