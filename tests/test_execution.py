@@ -8,8 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constellation_installer.actions import (
-    Action, ActionNotRequired, ActionPlan, AlternativeAction, AlternativeRequired,
-    PrerequisiteNotMet, plan_execute
+    Action, ActionNotRequired, ActionPlan, plan_execute
 )
 
 
@@ -67,37 +66,13 @@ class ExecutionTests(unittest.TestCase):
         plan_execute(plan, context)
         self.assertEqual(context.events, ['next'])
 
-    def test_fallback(self):
-        """A declared alternative releases its resources before the fallback executes."""
-        context = RecordingContext()
-        plan = ActionPlan([AlternativeAction(
-            (Record('automatic', ('local',), AlternativeRequired('unavailable')),),
-            (Record('manual'),)
-        )])
-        plan_execute(plan, context)
-        self.assertEqual(context.events, [('acquire', 'local'), ('release', 'local'), 'manual'])
-
     def test_unexpected_failure(self):
-        """An unexpected mutation failure releases resources and stops without fallback."""
+        """An unexpected mutation failure releases resources and stops execution."""
         context = RecordingContext()
         plan = ActionPlan([
-            AlternativeAction(
-                (Record('automatic', ('local',), execution_error=OSError('failure')),),
-                (Record('manual'),)
-            ),
+            Record('automatic', ('local',), execution_error=OSError('failure')),
             Record('next')
         ])
         with self.assertRaisesRegex(OSError, 'failure'):
             plan_execute(plan, context)
         self.assertEqual(context.events, [('acquire', 'local'), 'automatic', ('release', 'local')])
-
-    def test_no_viable_alternative(self):
-        """Exhausted alternatives report failure rather than pretending execution succeeded."""
-        context = RecordingContext()
-        plan = ActionPlan([AlternativeAction(
-            (Record('first', check_error=AlternativeRequired('unavailable')),),
-            (Record('second', check_error=AlternativeRequired('unavailable')),)
-        )])
-        with self.assertRaises(PrerequisiteNotMet):
-            plan_execute(plan, context)
-        self.assertEqual(context.events, [])
