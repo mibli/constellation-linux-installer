@@ -51,17 +51,16 @@ def standalone_client_plan(game, pfx, files, update, staging_roots):
     require(not obsolete, 'Previous release has obsolete client files; uninstall first: '+', '.join(obsolete))
     for source, rel, digest in files:
         dst = game/rel
-        require(not dst.is_symlink() and dst.resolve()
-                == dst, f'Unsafe client path: {dst}')
-        require(not dst.exists() or dst.stat().st_nlink == 1,
-                f'Linked client file: {dst}; restore/remove managed files first')
+        if staging_roots:
+            require(not dst.is_symlink() and (not dst.exists() or dst.stat().st_nlink == 1),
+                    f'Linked client file: {dst}; restore/remove managed files first')
         if dst.exists() and staging_roots:
             entry = old.get(str(dst), {})
             require(entry.get('kind') == 'client' and entry.get('sha256') == sha(
                 dst), f'Untracked client file with Amethyst configured: {dst}; remove or inspect it manually first')
         if dst.exists() and sha(dst) == digest:
             continue
-        require(not dst.exists() or (update and dst.stat().st_nlink == 1),
+        require(not dst.exists() or update,
                 f'Existing client conflict: {dst}; use --update only for standalone files')
         client.append(WriteFile(dst, source, None, sha(dst) if dst.exists() else None, 'client'))
     return client
