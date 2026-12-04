@@ -12,9 +12,9 @@ from .amethyst import (
 )
 from .common import (
     apply_common, backup_selection, common_plan, execute_backup,
-    finish_steam_options, steam_options_plan
+    finish_steam_options, replacement_paths, steam_options_plan
 )
-from .local_actions import ownership
+from .local_actions import WriteFile, ownership
 from .managed_actions import (
     DeployProfile, ImportMod, ManagedContext, RestoreDeployment,
     SetModEnabled, SetPluginEnabled
@@ -69,7 +69,7 @@ def standalone(a, archive, game, pfx, files, version):
             continue
         require(not dst.exists() or (a.update and dst.stat().st_nlink == 1),
                 f'Existing client conflict: {dst}; use --update only for standalone files')
-        client.append((dst, source, None, sha(dst) if dst.exists() else None))
+        client.append(WriteFile(dst, source, None, sha(dst) if dst.exists() else None, 'client'))
     plan = client+plan
     install_preview(plan)
     if not a.install:
@@ -78,13 +78,13 @@ def standalone(a, archive, game, pfx, files, version):
     require(a.manual_client, 'Standalone installation requires --manual-client')
     steam_plan = steam_options_plan(a, launcher)
     backup = backup_selection(
-        a, pfx, [dst for dst, _, _, old in plan if old is not None])
+        a, pfx, replacement_paths(plan))
     if backup:
         preview_group('Optional backup — files included', backup)
         if a.wizard and not a.backup:
             a.backup = confirm('Back up the listed files before replacement?', default=False)
     if not confirm_overridable(a, 'Do you want to continue with manual installation?',
-                               destructive=(bool(staging_roots) or any(old is not None for _, _, _, old in plan))):
+                               destructive=(bool(staging_roots) or bool(replacement_paths(plan)))):
         LOG.info('Cancelled. No installation changes made.')
         return 1
     closed_processes()
@@ -94,7 +94,7 @@ def standalone(a, archive, game, pfx, files, version):
     with direct_manager_guard(staging_roots):
         if a.backup and backup:
             execute_backup(a, game, pfx, backup)
-        apply_common(plan, pfx, game, manual=True)
+        apply_common(plan, pfx, game)
     LOG.info('\nACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.\n')
     finish_steam_options(a, launcher, steam_plan)
     return 0
@@ -228,17 +228,17 @@ def managed_installation(a, archive, game, pfx, files, version):
             LOG.debug('Amethyst may maintain its own job history.')
             return 0
         steam_plan = steam_options_plan(a, launcher)
-        if replace or any(old is not None for _, _, _, old in plan):
+        if replace or bool(replacement_paths(plan)):
             LOG.warning(
                 'Replacement is permanent. Amethyst mods are not included in the installer backup.')
         backup = backup_selection(
-            a, pfx, [dst for dst, _, _, old in plan if old is not None])
+            a, pfx, replacement_paths(plan))
         if backup:
             preview_group('Optional backup — files included', backup)
             if a.wizard and not a.backup:
                 a.backup = confirm("Back up the listed files before replacement?", default=False)
         if not confirm_overridable(a, 'Do you want to continue with the listed installation changes?',
-                                   destructive=(replace or any(old is not None for _, _, _, old in plan))):
+                                   destructive=(replace or bool(replacement_paths(plan)))):
             LOG.info('Cancelled. No installation changes made.')
             return 1
         closed_processes()
@@ -257,7 +257,7 @@ def managed_installation(a, archive, game, pfx, files, version):
             client_zip = make_archive(files)
             actions.append(ImportMod(APP, a.profile, name, client_zip, replace))
         # Authorization covers the previewed changes only.
-        if not plan_execute(actions, context, lambda action, exc: False):
+        if not plan_execute(actions, context):
             return 1
         scope = {'game': APP, 'profile': a.profile}
         current = mods(a.profile)
@@ -274,7 +274,7 @@ def managed_installation(a, archive, game, pfx, files, version):
         actions = []
         if not row.get('enabled'):
             actions.append(SetModEnabled(APP, a.profile, name, True))
-        if not plan_execute(actions, context, lambda action, exc: False):
+        if not plan_execute(actions, context):
             return 1
         # Let the API validate the plugin name; inventory first for diagnosis.
         rpc.list_plugins(scope)
@@ -282,7 +282,7 @@ def managed_installation(a, archive, game, pfx, files, version):
             SetPluginEnabled(APP, a.profile, 'ConstellationMP.esm', True),
             DeployProfile(APP, a.profile)
         ]
-        if not plan_execute(actions, context, lambda action, exc: False):
+        if not plan_execute(actions, context):
             return 1
         missing = verify_payload(files, game)
         require(not missing, 'Deployment hash mismatch/missing: ' +
