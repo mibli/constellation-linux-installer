@@ -31,6 +31,7 @@ class Action(ABC):
     """An inspectable operation with a separate, non-mutating check phase."""
 
     needs = ()
+    implicit = False  # Executed normally, omitted from the user-facing plan.
 
     @property
     @abstractmethod
@@ -59,8 +60,11 @@ class ActionPlan:
     >>> action = PrintManualLaunchOptions('%command%')
     >>> ActionPlan([action]) == ActionPlan((action,))
     True
-    >>> list(ActionPlan([action]).preview())
-    ['1. Print manual Steam launch options', '   %command%']
+    >>> from .managed import DeployProfile
+    >>> list(ActionPlan([action, DeployProfile('1716740', 'current')]).preview())
+    ['1. Deploy profile current']
+    >>> list(ActionPlan([action])) == [action]
+    True
     >>> ActionPlan(['not an action'])
     Traceback (most recent call last):
         ...
@@ -81,7 +85,8 @@ class ActionPlan:
         return len(self.actions)
 
     def preview(self):
-        for number, action in enumerate(self.actions, 1):
+        visible = (action for action in self.actions if not action.implicit)
+        for number, action in enumerate(visible, 1):
             lines = iter(action.preview())
             yield f'{number}. {next(lines)}'
             for line in lines:
@@ -120,8 +125,11 @@ class AlternativeAction(Action):
     def preview(self):
         yield self.description
         for number, branch in enumerate(self.alternatives, 1):
+            lines = tuple(branch.preview())
+            if not lines:
+                continue
             yield f'Alternative {number}:'
-            for line in branch.preview():
+            for line in lines:
                 yield f'  {line}'
 
     def execute(self, context):
