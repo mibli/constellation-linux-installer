@@ -8,16 +8,16 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from .amethyst import (
-    Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
+    Amethyst, config_paths, manager_inventory, probe_lock
 )
 from .common import (
-    PURGE_CHARACTER_DATA, PURGE_TEMPLATE_SAVES, backup_selection, execute_backup
+    PURGE_CHARACTER_DATA, PURGE_TEMPLATE_SAVES, backup_selection
 )
 from .compatibility import compatibility_payload
 from .actions import (
-    DeployProfile, ManagedContext, RemoveMod, RestoreDeployment,
-    SetModEnabled, SetPluginEnabled, LocalContext, RemoveFile, ownership,
-    ownership_path, plan_execute, safe_file
+    BackupFiles, DeployProfile, ExecutionContext, RemoveFile, RemoveMod,
+    RestoreDeployment, SetModEnabled, SetPluginEnabled, VerifyClientRemoved,
+    VerifyRemovalPlan, ownership, ownership_path, plan_execute, safe_file
 )
 from .payload import CLIENT, payload
 from .safety import closed_processes
@@ -162,14 +162,11 @@ class ManagedRemoval:
                 matches[0][0] if matches and matches[0][1]['enabled'] else None,
                 active, deployed)
 
-    def apply(self, plan):
-        """Revalidate the preview, then delegate every mutation to the service."""
-        require(self.plan() == plan,
-                'Amethyst state changed since preview; rerun uninstall')
+    def prepare_actions(self, plan):
+        """Translate the approved removal snapshot into ordered actions."""
         name, _, enabled, plugin, active, _ = plan
         profile = self.args.profile
-        context = ManagedContext(self.rpc, self.staging)
-        actions = []
+        actions = [VerifyRemovalPlan(self, plan)]
         if plugin:
             actions.append(SetPluginEnabled(APP, profile, plugin, False))
         if active:
@@ -179,15 +176,8 @@ class ManagedRemoval:
         actions.append(RemoveMod(APP, profile, name))
         if active:
             actions.append(DeployProfile(APP, profile))
-        # The complete removal plan has already been authorized. Unexpected
-        # additional confirmation requirements must stop local removal too.
-        require(
-            plan_execute(actions, context),
-            'Managed removal interrupted; local removal will not proceed'
-        )
-        require(not (self.game / CLIENT).exists(),
-                'Client still exists in game directory after managed removal; inspect Amethyst before retrying')
-        LOG.info('Removed "%s" through Amethyst.', name)
+        actions.append(VerifyClientRemoved())
+        return actions
 
 
 def uninstall(game, pfx, a):
@@ -436,18 +426,20 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     fresh_roots, fresh_mods = manager_inventory(game, a.amethyst_config)
     require((fresh_roots, fresh_mods) == (staging_roots, manager_mods),
             "Amethyst ownership changed; rerun preview")
-    # Back up local files before any mutations, but never hold the operation
-    # lock while the native service is executing its own jobs.
+    context = ExecutionContext(
+        game, pfx, data,
+        rpc=removal.rpc if removal else None,
+        staging=removal.staging if removal else None,
+        staging_roots=tuple(sorted(staging_roots))
+    )
+    execution = []
     if a.backup and backup:
-        with direct_manager_guard(staging_roots):
-            execute_backup(a, game, pfx, backup)
+        execution.append(BackupFiles(tuple(backup), a.backup_dir))
     if managed_plan:
-        removal.apply(managed_plan)
-    closed_processes()
-    with direct_manager_guard(staging_roots):
-        context = LocalContext(game, pfx, data)
-        if not plan_execute(actions, context):
-            return 1
+        execution.extend(removal.prepare_actions(managed_plan))
+    execution.extend(actions)
+    if not plan_execute(execution, context):
+        return 1
     LOG.info('Completed: %d local file(s) removed%s.', len(selected),
              ' and one Amethyst mod removed' if managed_plan else '')
     return 0
