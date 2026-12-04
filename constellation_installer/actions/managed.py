@@ -8,15 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .base import Action, ActionNotRequired
-from ..amethyst import Amethyst, probe_lock
+from ..amethyst import probe_lock
 from ..safety import closed_processes
 from ..utils import require
-
-
-@dataclass(frozen=True)
-class ManagedContext:
-    rpc: Amethyst
-    staging: Path
 
 
 @dataclass(frozen=True)
@@ -29,6 +23,8 @@ class ManagedAction(Action):
         return {'game': self.game, 'profile': self.profile}
 
     def check(self, context, *, confirmed=False):
+        require(context.rpc is not None and context.staging is not None,
+                'Managed action requires an open RPC session and staging path')
         closed_processes()
         probe_lock(context.staging)
         require(
