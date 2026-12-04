@@ -7,6 +7,7 @@ not mutate installation state during prerequisite checks.
 from abc import ABC, abstractmethod
 from contextlib import ExitStack
 from dataclasses import dataclass
+from typing import Tuple
 import logging
 
 from ..exceptions import InstallerError
@@ -40,6 +41,10 @@ class Action(ABC):
     def description(self):
         """Describe the intended operation without executing it."""
 
+    def preview(self):
+        """Describe this operation without inspecting or changing state."""
+        return (self.description,)
+
     def check(self, context, *, confirmed=False):
         """Validate current prerequisites, raising before any mutation.
 
@@ -50,6 +55,31 @@ class Action(ABC):
     @abstractmethod
     def execute(self, context):
         """Perform the operation and verify its relevant postconditions."""
+
+
+@dataclass(frozen=True)
+class ActionPlan:
+    """An ordered, inspectable snapshot of intended operations."""
+
+    actions: Tuple[Action, ...]
+
+    def __post_init__(self):
+        object.__setattr__(self, 'actions', tuple(self.actions))
+        if not all(isinstance(action, Action) for action in self.actions):
+            raise TypeError('An action plan may contain only actions')
+
+    def __iter__(self):
+        return iter(self.actions)
+
+    def __len__(self):
+        return len(self.actions)
+
+    def preview(self):
+        for number, action in enumerate(self.actions, 1):
+            lines = iter(action.preview())
+            yield f'{number}. {next(lines)}'
+            for line in lines:
+                yield f'   {line}'
 
 
 @dataclass(frozen=True, init=False)
@@ -63,7 +93,7 @@ class AlternativeAction(Action):
     alternatives: tuple
 
     def __init__(self, *alternatives):
-        branches = tuple(tuple(branch) for branch in alternatives)
+        branches = tuple(ActionPlan(branch) for branch in alternatives)
         if not branches or any(not branch for branch in branches):
             raise ValueError('Expected nonempty alternative action subsets')
         object.__setattr__(self, 'alternatives', branches)
@@ -71,6 +101,13 @@ class AlternativeAction(Action):
     @property
     def description(self):
         return 'Execute first viable authorized alternative'
+
+    def preview(self):
+        yield self.description
+        for number, branch in enumerate(self.alternatives, 1):
+            yield f'Alternative {number}:'
+            for line in branch.preview():
+                yield f'  {line}'
 
     def execute(self, context):
         return self.execute_alternatives(context)
