@@ -72,20 +72,6 @@ def finish_log():
             "Home directory redacted in log; other local paths may remain. Review before sharing.")
 
 
-def preview_group(title, paths):
-    groups = {}
-    for path in sorted(set(paths)):
-        groups.setdefault(path.parent, []).append(path.name)
-    if not groups:
-        return
-    LOG.info('\n%s:', title)
-    for parent, names in groups.items():
-        for name in names:
-            LOG.info('  * %s', parent/name)
-        if parent != list(groups)[-1]:
-            LOG.info('')
-
-
 def preview_plan(plan):
     LOG.info('\nPlanned actions (in execution order):')
     for line in plan.preview():
