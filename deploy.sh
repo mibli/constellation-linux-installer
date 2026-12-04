@@ -32,7 +32,7 @@ module_files=(
     compatibility.py exceptions.py installation.py payload.py prerequisites.py
     removal.py rpc.py safety.py steam.py terminal.py utils.py
     actions/__init__.py actions/base.py actions/local.py actions/managed.py
-    actions/configuration.py
+    actions/configuration.py actions/verification.py
 )
 [[ ! -L "$target/$package/actions" ]] || fail 'Remove the existing actions directory symlink before deployment.'
 [[ ! -e "$target/$package/actions" || -d "$target/$package/actions" ]] || fail 'actions is not a directory.'
