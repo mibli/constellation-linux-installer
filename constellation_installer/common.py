@@ -4,12 +4,12 @@ import json
 import logging
 import shlex
 import sys
-import zipfile
 
 from . import backup as backup_module
 from . import compatibility, steam
 from .actions import (
-    BackupFiles, ExecutionContext, SetSteamLaunchOptions, WriteFile, ownership, plan_execute
+    AlternativeAction, BackupFiles, ExecutionContext, PrintManualLaunchOptions,
+    SetSteamLaunchOptions, WriteFile, ownership, plan_execute
 )
 from .exceptions import SteamConfigurationRequired
 from .payload import CLIENT
@@ -72,33 +72,13 @@ def steam_options_plan(a, launcher):
     return SetSteamLaunchOptions(path, snapshot, old, new, options)
 
 
-def finish_steam_options(a, launcher, plan):
+def steam_configuration_action(a, launcher, automatic):
     options = launch_options(launcher, a.with_ncrypt)
-    if plan is not None:
-        try:
-            require(plan.options == options, 'Launch options changed after the preview')
-            require(
-                plan_execute([plan], None),
-                'Steam configuration interrupted'
-            )
-            LOG.info('\nSteam launch options configured for account %s.\n',
-                     plan.path.parent.parent.name)
-            return
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
-            LOG.warning('\nSteam configuration was not completed: %s\n', exc)
-    LOG.info(
-        "\n"
-        "%s\n"
-        "ACTION REQUIRED — Steam launch options\n"
-        "\n"
-        "Steam > Starfield > Properties > Launch Options\n"
-        "Replace the existing options with:\n"
-        "\n"
-        "%s\n"
-        "\n"
-        "%s\n",
-        '=' * 64, options, '=' * 64
-    )
+    manual = PrintManualLaunchOptions(options)
+    if automatic is None:
+        return manual
+    require(automatic.options == options, 'Launch options changed after the preview')
+    return AlternativeAction((automatic,), (manual,))
 
 
 def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
