@@ -292,7 +292,7 @@ def managed_installation(a, archive, game, pfx, files, version):
             a.profile, g, name, same, replace, files, dependencies, catalogue, game
         )
         client_actions.append(VerifyLocalPlan(
-            archive, tuple(files), a.update, a.with_ncrypt, launcher, tuple(plan)
+            archive, tuple(files), a.update, a.with_ncrypt, launcher, ActionPlan(plan)
         ))
         client_actions.extend(plan)
         if not a.install:
