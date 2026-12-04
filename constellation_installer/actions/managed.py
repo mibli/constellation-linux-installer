@@ -143,6 +143,21 @@ class DeployProfile(ManagedAction):
 
 @dataclass(frozen=True)
 class ImportMod(ManagedAction):
+    """Import an archive using the explicit replacement policy.
+
+    >>> from unittest.mock import Mock, patch
+    >>> from types import SimpleNamespace
+    >>> rpc = Mock()
+    >>> action = ImportMod('1716740', 'current', 'client', (('source', 'path', 'digest'),))
+    >>> with patch(__name__ + '.make_archive', return_value=Path('/cache/client.zip')):
+    ...     action.execute(SimpleNamespace(rpc=rpc))
+    >>> rpc.job.assert_called_once_with('downloads.install.start', {
+    ...     'game': '1716740', 'profile': 'current', 'archive_path': '/cache/client.zip',
+    ...     'name': 'client', 'if_exists': 'fail', 'installer_policy': 'reject',
+    ...     'interactive': False
+    ... })
+    """
+
     name: str
     files: tuple
     replace: bool = False
@@ -170,6 +185,18 @@ class ImportMod(ManagedAction):
 
 @dataclass(frozen=True)
 class RemoveMod(ManagedAction):
+    """Remove only the named mod and check its disappearance from inventory.
+
+    >>> from unittest.mock import Mock
+    >>> from types import SimpleNamespace
+    >>> rpc = Mock()
+    >>> rpc.list_mods.return_value = []
+    >>> RemoveMod('1716740', 'current', 'client').execute(SimpleNamespace(rpc=rpc))
+    >>> rpc.job.assert_called_once_with('mods.remove.start', {
+    ...     'game': '1716740', 'profile': 'current', 'mods': ['client'], 'confirm': True
+    ... })
+    """
+
     name: str
     path: Optional[Path] = None
 
