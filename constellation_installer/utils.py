@@ -12,6 +12,14 @@ def confirm(prompt, default=False):
 
 
 def require(condition, message):
+    """Raise an actionable error when a prerequisite is not satisfied.
+
+    >>> require(True, 'not used')
+    >>> require(False, 'Missing dependency')
+    Traceback (most recent call last):
+        ...
+    ValueError: Missing dependency
+    """
     if not condition:
         raise ValueError(message)
 
