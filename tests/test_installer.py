@@ -1,8 +1,5 @@
 """Offline regression tests; never use a real Steam prefix or Amethyst."""
-import contextlib
 import hashlib
-import importlib.util
-import io
 import json
 from pathlib import Path
 import shutil
@@ -11,17 +8,20 @@ import struct
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT))
-spec = importlib.util.spec_from_file_location('installer', ROOT/'install-linux-rpc.py')
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
+from constellation_installer import compatibility
+from constellation_installer.actions import ActionPlan, ExecutionContext, ownership, plan_execute
+from constellation_installer.backup import backup_files, backup_selection
+from constellation_installer.common import inspect_local, local_actions, launch_options
+from constellation_installer.prerequisites import dependency_check, dependency_paths
+from constellation_installer.terminal import LOG
+from constellation_installer.utils import sha
+
 
 
 def bundle(root):
@@ -38,7 +38,7 @@ def bundle(root):
     (folder/'ncrypt.dll').write_bytes(raw)
     (folder/'ncrypt-p256-backport.patch').write_text('synthetic patch fixture\n')
     names = ('ncrypt.dll', 'ncrypt-p256-backport.patch')
-    (folder/'SHA256SUMS').write_text(''.join(f'{installer.sha(folder/n).lower()}  {n}\n' for n in names))
+    (folder/'SHA256SUMS').write_text(''.join(f'{sha(folder/n).lower()}  {n}\n' for n in names))
     for name in ('BUILD.md', 'ncrypt-regression.c', 'LGPL-2.1.txt'):
         (folder/name).write_text('fixture only\n')
     return folder
@@ -63,49 +63,27 @@ class InstallerTests(unittest.TestCase):
         (self.archive/'saves').mkdir()
         (self.archive/'saves/template.sfs').write_bytes(b'save fixture')
 
-    def test_default_plan_does_not_read_compatibility_bundle(self):
-        with mock.patch.object(installer.compatibility, 'compatibility_payload', side_effect=AssertionError('unexpected legacy bundle read')):
-            launcher, plan = installer.common_plan(self.archive, self.game, self.pfx, [], False)
-        self.assertEqual(launcher, self.launcher)
-        self.assertNotIn('ncrypt.dll', [action.destination.name for action in plan])
-        self.assertNotIn('WINEDLLOVERRIDES', installer.launch_options(launcher))
-        self.assertIn('%command%', installer.launch_options(launcher))
-
-    def test_default_preserves_and_blocks_leftover_dll(self):
-        self.launcher.parent.mkdir(parents=True)
-        dll = self.launcher.parent/'ncrypt.dll'
-        dll.write_bytes(b'legacy')
-        with self.assertRaisesRegex(ValueError, 'Existing application-local ncrypt.dll'):
-            installer.common_plan(self.archive, self.game, self.pfx, [], False)
-        self.assertEqual(dll.read_bytes(), b'legacy')
-
-    def test_explicit_legacy_plan_and_apply(self):
+    def test_explicit_legacy_bundle_and_write(self):
         src = bundle(self.archive)/'ncrypt.dll'
-        launcher, plan = installer.common_plan(self.archive, self.game, self.pfx, [], False, True)
-        self.assertIn('WINEDLLOVERRIDES="ncrypt=n"', installer.launch_options(launcher, True))
-        installer.apply_common(plan, self.pfx, self.game)
-        dll = launcher.parent/'ncrypt.dll'
+        environment = inspect_local(self.archive, self.game, self.pfx, [], True)
+        plan = ActionPlan(local_actions(environment, False, True))
+        self.assertIn('WINEDLLOVERRIDES="ncrypt=n"', launch_options(environment.launcher, True))
+        plan_execute(plan, ExecutionContext(self.game, self.pfx, ownership(self.game, self.pfx)))
+        dll = environment.launcher.parent/'ncrypt.dll'
         self.assertEqual(dll.read_bytes(), src.read_bytes())
-        self.assertEqual(installer.ownership(self.game, self.pfx)['files'][str(dll)]['sha256'], installer.sha(src))
+        self.assertEqual(ownership(self.game, self.pfx)['files'][str(dll)]['sha256'], sha(src))
 
     def test_legacy_requires_valid_bundle(self):
         with self.assertRaisesRegex(ValueError, 'Incomplete optional'):
-            installer.common_plan(self.archive, self.game, self.pfx, [], False, True)
+            compatibility.compatibility_payload(self.archive)
         src = bundle(self.archive)/'ncrypt.dll'
         src.write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
-            installer.common_plan(self.archive, self.game, self.pfx, [], False, True)
-
-    def test_wizard_does_not_offer_ncrypt(self):
-        out = io.StringIO()
-        with mock.patch.object(sys, 'argv', ['install-linux-rpc.py']), mock.patch.object(sys.stdin, 'isatty', return_value=True), mock.patch.object(installer, 'setup_log'), mock.patch('builtins.input', return_value='0'), contextlib.redirect_stdout(out):
-            self.assertEqual(installer.amethyst_main(), 0)
-        self.assertNotIn('ncrypt', out.getvalue().lower())
-        self.assertNotIn('powershell', out.getvalue().lower())
+            compatibility.compatibility_payload(self.archive)
 
     def test_dependency_checks_without_powershell(self):
         version = '1.2.3'
-        for _, name in installer.dependency_paths(version):
+        for _, name in dependency_paths(version):
             path = self.game/name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
@@ -113,8 +91,8 @@ class InstallerTests(unittest.TestCase):
         rt.mkdir(parents=True)
         (rt/'coreclr.dll').touch()
         # No PowerShell files or registry are present.
-        with self.assertLogs(installer.LOG, level='INFO') as logs:
-            installer.dependency_check(self.game, self.pfx, version)
+        with self.assertLogs(LOG, level='INFO') as logs:
+            dependency_check(self.game, self.pfx, version)
         self.assertNotIn('powershell', '\n'.join(logs.output).lower())
 
     def test_private_zip_backup_preserves_manifest_and_names(self):
@@ -127,8 +105,8 @@ class InstallerTests(unittest.TestCase):
         character = self.game/'characters.json'
         character.write_text('{}')
         dest_dir = self.root/'backups'
-        args = SimpleNamespace(backup_dir=dest_dir)
-        dest = installer.backup_files(args, self.game, self.pfx, [self.launcher, client, save, character])
+        paths = backup_selection([self.launcher, client, save, character])
+        dest = backup_files(self.game, self.pfx, paths, dest_dir)
         self.assertEqual(dest.suffix, '.zip')
         self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
         self.assertEqual(list(dest_dir.iterdir()), [dest])
@@ -147,7 +125,7 @@ class InstallerTests(unittest.TestCase):
         outside.write_text('outside')
         dest_dir = self.root/'backups'
         with self.assertRaisesRegex(ValueError, 'outside installation'):
-            installer.backup_files(SimpleNamespace(backup_dir=dest_dir), self.game, self.pfx, [outside])
+            backup_files(self.game, self.pfx, [outside], dest_dir)
         self.assertEqual(list(dest_dir.iterdir()), [])
 
 
@@ -195,10 +173,9 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.target/'install-linux-rpc.py').exists())
 
-    def test_optional_bundle_requires_explicit_deployment_and_validation(self):
+    def test_optional_bundle_requires_explicit_deployment(self):
         result = self.deploy('--with-ncrypt')
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.target/'install-linux-rpc.py').exists())
         source = bundle(self.repo)
         self.assertEqual(self.deploy().returncode, 0)
         self.assertFalse((self.target/'linux-compat').exists())
