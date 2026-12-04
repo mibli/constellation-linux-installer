@@ -40,11 +40,57 @@ def ownership(game, pfx):
 
 
 def safe_file(path):
+    """Accept regular files through directory links, but not direct file links.
+
+    >>> with tempfile.TemporaryDirectory() as directory:
+    ...     root = Path(directory)
+    ...     (root/'real').mkdir()
+    ...     file = root/'real/file'
+    ...     file.touch()
+    ...     (root/'alias').symlink_to(root/'real', target_is_directory=True)
+    ...     (root/'link').symlink_to(file)
+    ...     os.link(file, root/'hardlink')
+    ...     print(safe_file(root/'alias/file'), safe_file(root/'link'), safe_file(root/'hardlink'))
+    True False True
+    """
     return path.is_file() and not path.is_symlink()
 
 
 @dataclass(frozen=True)
 class WriteFile(Action):
+    """Create or replace a file and record its ownership when requested.
+
+    >>> from .context import ExecutionContext
+    >>> with tempfile.TemporaryDirectory() as directory:
+    ...     root = Path(directory)
+    ...     game, prefix = root/'game', root/'prefix'
+    ...     context = ExecutionContext(game, prefix, ownership(game, prefix))
+    ...     destination = game/'client.dll'
+    ...     source = root/'source.dll'
+    ...     _ = source.write_bytes(b'client')
+    ...     action = WriteFile(destination, source, None, None, 'client')
+    ...     action.check(context)
+    ...     action.execute(context)
+    ...     print(destination.read_bytes())
+    ...     print(ownership(game, prefix)['files'][str(destination)]['sha256'] == sha(source))
+    b'client'
+    True
+
+    Replacement must not modify another hardlink to the old file.
+
+    >>> with tempfile.TemporaryDirectory() as directory:
+    ...     root = Path(directory)
+    ...     context = ExecutionContext(root, root/'prefix', ownership(root, root/'prefix'))
+    ...     destination, alias = root/'settings.json', root/'alias.json'
+    ...     _ = destination.write_text('{}')
+    ...     os.link(destination, alias)
+    ...     action = WriteFile(destination, None, {'enabled': True}, sha(destination))
+    ...     action.check(context)
+    ...     action.execute(context)
+    ...     print(json.loads(destination.read_text()), alias.read_text())
+    {'enabled': True} {}
+    """
+
     needs = (Resource.LOCAL_FILES,)
 
     destination: Path
@@ -103,6 +149,21 @@ class WriteFile(Action):
 
 @dataclass(frozen=True)
 class RemoveFile(Action):
+    """Remove only the expected file and forget its ownership.
+
+    >>> from .context import ExecutionContext
+    >>> with tempfile.TemporaryDirectory() as directory:
+    ...     root = Path(directory)
+    ...     context = ExecutionContext(root, root/'prefix', ownership(root, root/'prefix'))
+    ...     destination = root/'client.json'
+    ...     WriteFile(destination, None, {}, None, 'client').execute(context)
+    ...     action = RemoveFile(destination, sha(destination))
+    ...     action.check(context)
+    ...     action.execute(context)
+    ...     print(destination.exists(), ownership(root, context.prefix)['files'])
+    False {}
+    """
+
     needs = (Resource.LOCAL_FILES,)
 
     destination: Path
