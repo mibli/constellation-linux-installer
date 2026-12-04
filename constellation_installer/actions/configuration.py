@@ -25,6 +25,11 @@ class BackupFiles(Action):
     def description(self):
         return f'Back up {len(self.paths)} selected file(s)'
 
+    def preview(self):
+        yield self.description
+        for path in self.paths:
+            yield str(path)
+
     def check(self, context, *, confirmed=False):
         for path in self.paths:
             require(
@@ -51,7 +56,13 @@ class SetSteamLaunchOptions(Action):
 
     @property
     def description(self):
-        return 'Configure offline Steam launch options'
+        return f'Configure offline Steam launch options: {self.path}'
+
+    def preview(self):
+        yield self.description
+        if self.updated != self.snapshot[0]:
+            yield 'Back up previous options before replacement'
+        yield f'Proposed: {self.options}'
 
     def check(self, context, *, confirmed=False):
         try:
@@ -93,6 +104,10 @@ class PrintManualLaunchOptions(Action):
     @property
     def description(self):
         return 'Print manual Steam launch options'
+
+    def preview(self):
+        yield self.description
+        yield self.options
 
     def execute(self, context):
         LOG.info(
