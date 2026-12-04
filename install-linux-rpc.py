@@ -9,10 +9,8 @@ import logging
 import os
 import re
 import shlex
-import shutil
 import struct
 import sys
-import tempfile
 import zipfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -23,6 +21,9 @@ from constellation_installer.amethyst import (
     Amethyst, config_paths, direct_manager_guard, manager_inventory, probe_lock
 )
 from constellation_installer.actions import plan_execute
+from constellation_installer.local_actions import (
+    LocalContext, RemoveFile, WriteFile, ownership, safe_file
+)
 from constellation_installer.managed_actions import (
     DeployProfile, ImportMod, ManagedContext, RemoveMod, RestoreDeployment,
     SetModEnabled, SetPluginEnabled
@@ -216,83 +217,22 @@ def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
     return launcher, plan
 
 
-def ownership_path(pfx):
-    return pfx/'drive_c/users/steamuser/AppData/Local/Constellation/linux-install-ownership.json'
-
-
-def atomic_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    require(not path.is_symlink(), f'Refusing symlink: {path}')
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        temp = Path(f.name)
-        try:
-            f.write((json.dumps(data, indent=2)+'\n').encode())
-            f.flush()
-            os.fsync(f.fileno())
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
-
-
-def ownership(game, pfx):
-    path = ownership_path(pfx)
-    data = json.loads(path.read_text()) if path.exists() else {
-        'schema': 1, 'game': str(game), 'prefix': str(pfx), 'files': {}}
-    require(data.get('schema') == 1 and data.get('game') == str(game) and data.get('prefix') == str(
-        pfx) and isinstance(data.get('files'), dict), 'Ownership manifest belongs to another installation or is invalid')
-    return data
-
-
 def apply_common(plan, pfx, game, manual=False):
-    # No automatic backups. Each replacement is atomic; previous successful writes
-    # are tracked individually. No cross-operation transaction is promised.
-    data = ownership(game, pfx)
+    context = LocalContext(game, pfx, ownership(game, pfx))
+    local = pfx/'drive_c/users/steamuser/AppData/Local'
+    actions = []
     for dst, source, content, expected in plan:
-        compat_digest = None
-        if source and source.name == 'ncrypt.dll' and source.parent.name == 'linux-compat':
-            require(compatibility_payload(source.parent.parent)
-                    == source, 'Compatibility source changed')
-            compat_digest = sha(source)
-            require(dst.resolve() == dst and (not dst.exists() or dst.stat().st_nlink == 1),
-                    f'Unsafe NCrypt destination: {dst}')
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        require(not dst.is_symlink(), f'Refusing symlink: {dst}')
-        require((sha(dst) if dst.exists() else None) ==
-                expected, f'File changed since planning: {dst}')
-        with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as tmp:
-            temp = Path(tmp.name)
-            try:
-                if source:
-                    with source.open('rb') as f:
-                        shutil.copyfileobj(f, tmp)
-                else:
-                    tmp.write((json.dumps(content, indent=2)+'\n').encode())
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                digest = sha(temp)
-                require(compat_digest is None or digest ==
-                        compat_digest, "NCrypt source changed during copy")
-                if expected is None:
-                    with dst.open('xb') as f, temp.open('rb') as inp:
-                        shutil.copyfileobj(inp, f)
-                else:
-                    os.replace(temp, dst)
-                # Preserve saves and settings even if created by us. Track only
-                # removable client, launcher, and receipt files.
-                local = pfx/'drive_c/users/steamuser/AppData/Local'
-                kind = None
-                if manual and dst.is_relative_to(game):
-                    kind = 'client'
-                elif dst.parent == local/'Programs/Constellation':
-                    kind = 'launcher'
-                elif dst == local/'Constellation/install-receipt.json':
-                    kind = 'receipt'
-                if kind:
-                    data['files'][str(dst)] = {'sha256': digest, 'kind': kind}
-                    atomic_json(ownership_path(pfx), data)
-                LOG.debug('Wrote: %s', dst)
-            finally:
-                temp.unlink(missing_ok=True)
+        kind = (
+            'client' if manual and dst.is_relative_to(game) else
+            'launcher' if dst.parent == local/'Programs/Constellation' else
+            'receipt' if dst == local/'Constellation/install-receipt.json' else
+            None
+        )
+        actions.append(WriteFile(dst, source, content, expected, kind))
+    require(
+        plan_execute(actions, context, lambda action, exc: False),
+        'Local installation interrupted'
+    )
 
 
 # ---- Managed and standalone removal ----
@@ -500,10 +440,6 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     # immutable release. Never recurse or accept arbitrary executable names.
     mutable_launcher = {launcher, launcher.with_name(launcher.name+'.new'),
                         launcher.with_name(launcher.name+'.bak-update')}
-
-    def safe_file(path):
-        return (not path.is_symlink() and path.resolve() == path
-                and path.is_file() and path.stat().st_nlink == 1)
 
     # Adoption is optional. Only consult package files if an eligible local
     # candidate actually needs evidence; missing/bad evidence never blocks
@@ -713,18 +649,16 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
         removal.apply(managed_plan)
     closed_processes()
     with direct_manager_guard(staging_roots):
-        for dst, entry in planned:
-            require(safe_file(dst) and sha(dst) ==
-                    entry['sha256'], f'File changed: {dst}')
-            dst.unlink()
-            if data['files'].pop(str(dst), None) is not None:
-                atomic_json(ownership_path(pfx), data)
-            LOG.debug('Removed: %s', dst)
-        for dst, digest in extra:
-            require(dst.resolve() == dst and dst.is_file() and dst.stat(
-            ).st_nlink == 1 and sha(dst) == digest, f'File changed: {dst}')
-            dst.unlink()
-            LOG.debug('Purged: %s', dst)
+        context = LocalContext(game, pfx, data)
+        actions = [
+            RemoveFile(dst, entry['sha256']) for dst, entry in planned
+        ]
+        actions.extend(
+            RemoveFile(dst, digest, forget_ownership=False)
+            for dst, digest in extra
+        )
+        if not plan_execute(actions, context, lambda action, exc: False):
+            return 1
     LOG.info('Completed: %d local file(s) removed%s.', len(selected),
              ' and one Amethyst mod removed' if managed_plan else '')
     return 0
