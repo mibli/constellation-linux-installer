@@ -28,7 +28,7 @@ from .prerequisites import dependency_check, dependency_paths
 from .safety import closed_processes
 from .steam import APP
 from .terminal import confirm_overridable, preview_plan, preview_group, requirement_summary
-from .utils import confirm, require, sha
+from .utils import confirm, require
 
 LOG = logging.getLogger('constellation')
 
@@ -172,7 +172,7 @@ def make_plan(environment, decisions):
 
 def installation_decisions(a):
     return InstallationDecisions(
-        profile=a.profile, update=a.update, with_ncrypt=a.with_ncrypt,
+        profile=getattr(a, 'profile', None), update=a.update, with_ncrypt=a.with_ncrypt,
         allow_shared_update=a.allow_shared_update, backup=a.backup,
         backup_dir=a.backup_dir, install=a.install
     )
@@ -185,8 +185,8 @@ def prepare_install_backup(a, pfx, plan):
         a, pfx, replacement_paths(plan))
     if backup:
         preview_group('Optional backup — files included', backup)
-        if a.wizard and not a.backup:
-            a.backup = confirm('Back up the listed files before replacement?', default=False)
+        if a.backup is None:
+            a.backup = True if a.yes else confirm('Back up the listed files before replacement?', default=True)
     return backup
 
 
@@ -207,15 +207,15 @@ def managed_staging(a, game, pfx):
     staging = Path(data['staging_path']).resolve()
     require(staging.is_dir(), 'Amethyst staging path missing')
     LOG.debug('Game: %s\nPrefix: %s\nAmethyst: %s\nStaging: %s\nProfile: %s\nMode: %s',
-              game, pfx, config, staging, a.profile, 'INSTALL' if a.install else 'CHECK')
+              game, pfx, config, staging, '(current)', 'INSTALL' if a.install else 'CHECK')
     LOG.info('\nInstallation detected\n  Starfield: %s\n  Profile: %s\n  Deployment: %s',
-             game, a.profile, data['deploy_mode'])
+             game, '(current)', data['deploy_mode'])
     closed_processes()
     probe_lock(staging)
     return staging
 
 
-def inspect_managed_profile(rpc, game, profile, version):
+def inspect_managed_profile(rpc, game, version):
     hs = rpc.call('system.handshake', {'protocol_version': 1, 'client': {
                   'name': 'Constellation Linux Installer'}})
     require(hs['protocol']['version'] == 1,
@@ -238,17 +238,12 @@ def inspect_managed_profile(rpc, game, profile, version):
             game, 'RPC game path does not match discovered Steam game')
     profiles = rpc.list_profiles(APP)
     byname = {x['name']: x for x in profiles}
-    exists = profile in byname
-    require(
-        exists, 'Target profile absent; create it in Amethyst or select an existing --profile')
-    base = profile
-    require(not byname[base].get('is_group'),
-            'Profile groups are not supported by this installer')
+    base = rpc.current_profile(g, profiles)
     ver = rpc.job('games.version.get.start', {
                   'game': APP, 'profile': base})
     require(str(ver.get('version', '')).split('.')[:3] == version.split('.') and Path(ver.get(
         'game_path', '')).resolve() == game, f'Starfield version {ver.get("version")} is not supported (needs {version})')
-    return catalogue, g, profiles, byname, ver
+    return catalogue, g, profiles, byname, ver, base
 
 
 def select_managed_client(a, files, profiles, current, mods):
@@ -262,7 +257,7 @@ def select_managed_client(a, files, profiles, current, mods):
         name = possible[0]['name']
     elif len(possible) > 1:
         raise ValueError(
-            'Multiple Constellation mods detected; specify --mod-name and disable duplicates manually')
+            'Multiple Constellation mods detected: ' + ', '.join(x['name'] for x in possible) + '; specify --mod-name and disable duplicates manually')
     else:
         name = 'Constellation Multiplayer'
     require(name not in ('', '.', '..') and Path(name).name ==
@@ -372,8 +367,9 @@ def managed_installation(a, archive, game, pfx, files, version):
     command = shlex.split(a.amethyst_cli)
     require(bool(command), 'Empty CLI command')
     with Amethyst(command, job_timeout=a.job_timeout) as rpc:
-        catalogue, g, profiles, byname, ver = inspect_managed_profile(rpc, game, a.profile, version)
-        base = a.profile
+        catalogue, g, profiles, byname, ver, base = inspect_managed_profile(rpc, game, version)
+        a.profile = base
+        LOG.info('  Current profile: %s', base)
         def mods(profile):
             return rpc.list_mods(APP, profile)
         current = mods(base)
