@@ -40,7 +40,7 @@ class Action(ABC):
         """Perform the operation and verify its relevant postconditions."""
 
 
-def plan_execute(plan, context, confirm_action):
+def plan_execute(plan, context, confirm_action=None):
     """Execute an already previewed and authorized plan in order.
 
     confirm_action receives the action and its ConfirmationRequired
@@ -52,7 +52,7 @@ def plan_execute(plan, context, confirm_action):
         try:
             action.check(context)
         except ConfirmationRequired as exc:
-            if not confirm_action(action, exc):
+            if confirm_action is None or not confirm_action(action, exc):
                 LOG.info(
                     "Action declined: %s\n"
                     "Remaining actions will not be executed.",
