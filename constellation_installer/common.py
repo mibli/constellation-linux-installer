@@ -8,7 +8,7 @@ import sys
 from . import backup as backup_module
 from . import compatibility, steam
 from .actions import (
-    AlternativeAction, BackupFiles, ExecutionContext, PrintManualLaunchOptions,
+    ActionPlan, AlternativeAction, BackupFiles, ExecutionContext, PrintManualLaunchOptions,
     SetSteamLaunchOptions, WriteFile, ownership, plan_execute
 )
 from .exceptions import SteamConfigurationRequired
@@ -140,7 +140,7 @@ def common_plan(archive, game, pfx, files, update, with_ncrypt=False):
 
 def apply_common(plan, pfx, game):
     context = ExecutionContext(game, pfx, ownership(game, pfx))
-    require(plan_execute(plan, context), 'Local installation interrupted')
+    require(plan_execute(ActionPlan(plan), context), 'Local installation interrupted')
 
 
 def replacement_paths(plan):
@@ -166,6 +166,6 @@ def execute_backup(a, game, pfx, paths):
     action = BackupFiles(tuple(paths), a.backup_dir)
     context = ExecutionContext(game, pfx, {})
     require(
-        plan_execute([action], context),
+        plan_execute(ActionPlan([action]), context),
         'Backup interrupted'
     )
