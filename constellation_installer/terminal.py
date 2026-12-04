@@ -88,9 +88,8 @@ def preview_group(title, paths):
 
 def install_preview(plan):
     LOG.info('\nPlanned file changes (* selected):')
-    preview_group('Create', [dst for dst, _, _, old in plan if old is None])
-    preview_group('Replace', [dst for dst, _, _,
-                  old in plan if old is not None])
+    preview_group('Create', [action.destination for action in plan if action.previous_sha256 is None])
+    preview_group('Replace', [action.destination for action in plan if action.previous_sha256 is not None])
     if not plan:
         LOG.info('  No application files need changing.')
 
