@@ -40,6 +40,15 @@ class VerifyStagedPayload(ManagedAction):
 
 @dataclass(frozen=True)
 class VerifyPluginInventory(ManagedAction):
+    """Request plugin inventory for the intended profile.
+
+    >>> from unittest.mock import Mock
+    >>> from types import SimpleNamespace
+    >>> rpc = Mock()
+    >>> VerifyPluginInventory('1716740', 'current').execute(SimpleNamespace(rpc=rpc))
+    >>> rpc.list_plugins.assert_called_once_with({'game': '1716740', 'profile': 'current'})
+    """
+
     @property
     def description(self):
         return 'Inspect plugin inventory before activation'
@@ -72,6 +81,24 @@ class VerifyDeployment(Action):
 
 @dataclass(frozen=True)
 class VerifyClientRemoved(Action):
+    """Report a client that remains deployed after removal.
+
+    >>> from tempfile import TemporaryDirectory
+    >>> from types import SimpleNamespace
+    >>> from ..payload import CLIENT
+    >>> with TemporaryDirectory() as directory:
+    ...     game = Path(directory)
+    ...     context = SimpleNamespace(game=game)
+    ...     VerifyClientRemoved().execute(context)
+    ...     path = game/CLIENT
+    ...     path.parent.mkdir(parents=True)
+    ...     path.touch()
+    ...     VerifyClientRemoved().execute(context)
+    Traceback (most recent call last):
+        ...
+    ValueError: Client still exists in game directory after managed removal; inspect Amethyst before retrying
+    """
+
     @property
     def description(self):
         return 'Verify managed client removal'
