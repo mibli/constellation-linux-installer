@@ -302,8 +302,7 @@ def purge_plan(archive, config, session, planned):
     extra = []
 
     def add_extra(path):
-        require(path.resolve() == path and not path.is_symlink() and path.is_file(
-        ) and path.stat().st_nlink == 1, f'Unsafe purge target: {path}')
+        require(safe_file(path), f'Unsafe purge target: {path}')
         if not any(action.destination == path for action in planned + extra):
             extra.append(RemoveFile(path, sha(path), forget_ownership=False))
     # Allowlist only; unknown application files are retained for review.
@@ -313,8 +312,7 @@ def purge_plan(archive, config, session, planned):
             add_extra(path)
     for folder in (config/'stubs', session):
         if folder.exists():
-            require(folder.resolve() == folder and not folder.is_symlink(
-            ), f'Unsafe purge directory: {folder}')
+            require(not folder.is_symlink(), f'Unsafe purge directory: {folder}')
             for path in sorted(folder.rglob('*')):
                 require(not path.is_symlink(),
                         f'Symlink in purge directory: {path}')
