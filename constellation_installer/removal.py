@@ -217,7 +217,11 @@ class RemovalDecisions:
 
 
 def make_plan(environment, decisions):
-    """Select and order removal actions from facts, without inspecting the host."""
+    """Select and order removal actions from facts, without inspecting the host.
+
+    >>> make_plan(RemovalEnvironment(), RemovalDecisions()) == ActionPlan([])
+    True
+    """
     local = []
     for item in environment.files:
         if not decisions.uninstall or item.kind in ('purge', 'template'):
