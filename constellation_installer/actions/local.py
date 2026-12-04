@@ -58,7 +58,7 @@ class WriteFile(Action):
         operation = 'Create' if self.previous_sha256 is None else 'Replace'
         return f'{operation} {self.destination}'
 
-    def check(self, context, *, confirmed=False):
+    def check(self, context):
         dst = self.destination
         require(
             dst.is_relative_to(context.game) or dst.is_relative_to(context.prefix),
@@ -113,7 +113,7 @@ class RemoveFile(Action):
     def description(self):
         return f'Remove {self.destination}'
 
-    def check(self, context, *, confirmed=False):
+    def check(self, context):
         dst = self.destination
         require(
             dst.is_relative_to(context.game) or dst.is_relative_to(context.prefix),
