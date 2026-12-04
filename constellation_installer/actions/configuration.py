@@ -35,7 +35,6 @@ class BackupFiles(Action):
             require(
                 path.is_file()
                 and not path.is_symlink()
-                and path.resolve() == path
                 and (path.is_relative_to(context.game) or path.is_relative_to(context.prefix)),
                 f'Unsafe backup source: {path}'
             )
