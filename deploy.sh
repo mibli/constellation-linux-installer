@@ -27,7 +27,7 @@ done
 package=constellation_installer
 [[ ! -L "$target/$package" ]] || fail 'Remove the existing package directory symlink before deployment.'
 [[ ! -e "$target/$package" || -d "$target/$package" ]] || fail "$package is not a directory."
-module_files=(__init__.py amethyst.py backup.py cli.py compatibility.py exceptions.py payload.py rpc.py safety.py steam.py utils.py)
+module_files=(__init__.py actions.py amethyst.py backup.py cli.py compatibility.py exceptions.py managed_actions.py payload.py rpc.py safety.py steam.py utils.py)
 for f in "${module_files[@]}"; do
     [[ -f "$repo/$package/$f" && ! -L "$repo/$package/$f" ]] || fail "Missing or linked module: $f"
     [[ ! -d "$target/$package/$f" ]] || fail "Destination is a directory: $package/$f"
