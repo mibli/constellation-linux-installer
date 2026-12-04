@@ -39,39 +39,22 @@ def launch_options(launcher, with_ncrypt=False):
 
 
 def steam_options_plan(a, launcher):
-    if not a.install or not (a.wizard or a.set_steam_launch_options):
+    if not a.install or a.manual_steam:
         return None
     if steam.steam_running():
         LOG.info('\nSteam is running. Launch options will need to be set manually.\n')
         return None
     try:
-        path = steam.steam_config_path(a.steam_root, a.steam_account)
+        path = steam.steam_config_path(a.steam_root)
         snapshot = steam.steam_config_snapshot(path)
         options = launch_options(launcher, a.with_ncrypt)
         old, new = steam.steam_vdf_launch_options(snapshot[0], options)
     except SteamConfigurationRequired as exc:
-        LOG.warning(
-            "\n"
-            "%s; use --steam-root / --steam-account ACCOUNT_ID or configure manually.\n",
-            exc
-        )
+        LOG.warning('%s; configure launch options manually.', exc)
         return None
     except (OSError, ValueError, RecursionError) as exc:
-        LOG.warning('\nAutomatic Steam configuration unavailable: %s\n', exc)
+        LOG.warning('Automatic Steam configuration unavailable: %s', exc)
         return None
-    if new == snapshot[0]:
-        LOG.info('\nSteam launch options already match for account %s.\n',
-                 path.parent.parent.name)
-        return SetSteamLaunchOptions(path, snapshot, old, new, options)
-    LOG.info('\nOptional Steam launch options change — account %s',
-             path.parent.parent.name)
-    # Old options may contain private values; don't write them to diagnostics.
-    if sys.stdin.isatty():
-        print('Current:  '+(repr(old) if old is not None else '(not set)'))
-    LOG.info('Proposed: %s\nPrevious options will be backed up automatically. Keep Steam closed.\n', options)
-    if not a.set_steam_launch_options:
-        if not sys.stdin.isatty() or not confirm("Replace Steam launch options automatically?", default=False):
-            return None
     return SetSteamLaunchOptions(path, snapshot, old, new, options)
 
 
