@@ -5,6 +5,8 @@ import logging
 import re
 import shlex
 from contextlib import ExitStack
+from dataclasses import dataclass
+from typing import Optional
 from pathlib import Path
 
 from .amethyst import (
@@ -15,17 +17,27 @@ from .common import (
 )
 from .compatibility import compatibility_payload
 from .actions import (
-    BackupFiles, DeployProfile, ExecutionContext, RemoveFile, RemoveMod,
+    ActionPlan, BackupFiles, DeployProfile, ExecutionContext, RemoveFile, RemoveMod,
     RestoreDeployment, SetModEnabled, SetPluginEnabled, VerifyClientRemoved,
     VerifyRemovalPlan, ownership, ownership_path, plan_execute, safe_file
 )
 from .payload import CLIENT, payload
 from .safety import closed_processes
 from .steam import APP
-from .terminal import confirm_overridable, preview_group
+from .terminal import confirm_overridable, preview_group, preview_plan
 from .utils import confirm, require, sha
 
 LOG = logging.getLogger('constellation')
+
+
+@dataclass(frozen=True)
+class ManagedRemovalPlan:
+    name: str
+    path: Path
+    enabled: bool
+    plugin_to_disable: Optional[str]
+    deployment_active: bool
+    deployed_profile: Optional[str]
 
 
 class ManagedRemoval:
@@ -158,23 +170,27 @@ class ManagedRemoval:
                 'enabled'), bool), 'Unknown plugin activation state')
         require(not row.get('enabled') or matches,
                 'Enabled Constellation mod has no plugin inventory entry; inspect Amethyst')
-        return (name, str(path), bool(row.get('enabled')),
-                matches[0][0] if matches and matches[0][1]['enabled'] else None,
-                active, deployed)
+        return ManagedRemovalPlan(
+            name=name,
+            path=path,
+            enabled=bool(row.get('enabled')),
+            plugin_to_disable=matches[0][0] if matches and matches[0][1]['enabled'] else None,
+            deployment_active=active,
+            deployed_profile=deployed
+        )
 
     def prepare_actions(self, plan):
         """Translate the approved removal snapshot into ordered actions."""
-        name, _, enabled, plugin, active, _ = plan
         profile = self.args.profile
         actions = [VerifyRemovalPlan(self, plan)]
-        if plugin:
-            actions.append(SetPluginEnabled(APP, profile, plugin, False))
-        if active:
+        if plan.plugin_to_disable:
+            actions.append(SetPluginEnabled(APP, profile, plan.plugin_to_disable, False))
+        if plan.deployment_active:
             actions.append(RestoreDeployment(APP, profile))
-        if enabled:
-            actions.append(SetModEnabled(APP, profile, name, False))
-        actions.append(RemoveMod(APP, profile, name))
-        if active:
+        if plan.enabled:
+            actions.append(SetModEnabled(APP, profile, plan.name, False))
+        actions.append(RemoveMod(APP, profile, plan.name))
+        if plan.deployment_active:
             actions.append(DeployProfile(APP, profile))
         actions.append(VerifyClientRemoved())
         return actions
@@ -327,47 +343,37 @@ def purge_plan(archive, config, session, planned):
 
 # ---- Preview and authorization ----
 
-def preview_removal(a, planned, extra, selected, launcher, config, session,
-                    mutable_launcher, managed_plan):
-    LOG.info('\nPlanned changes — no installation files have been modified.')
-    LOG.info('* selected for removal')
-    preview_group('Launcher and self-update artifacts',
-                  [action.destination for action in planned if action.destination in mutable_launcher])
-    preview_group('Other installed Constellation files', [
-                  action.destination for action in planned if action.destination not in mutable_launcher])
-    preview_group('Constellation data', [action.destination for action in extra])
+def report_removal_policy(a, config, session, launcher, selected, managed_plan):
     retained = []
-    for candidate in (launcher, config/'install-receipt.json', config/'launcher-settings.json', config/'characters.json', config/'cst-launch.txt', config/'stubs', session):
-        if candidate.exists() and candidate not in selected and not any(candidate in x.parents for x in selected):
+    for candidate in (
+        launcher, config/'install-receipt.json', config/'launcher-settings.json',
+        config/'characters.json', config/'cst-launch.txt', config/'stubs', session
+    ):
+        if (
+            candidate.exists()
+            and candidate not in selected
+            and not any(candidate in path.parents for path in selected)
+        ):
             retained.append(candidate)
             LOG.debug('Preserved: %s', candidate)
-    if a.uninstall and not a.purge and any(x not in (launcher, config/'install-receipt.json') for x in retained):
+    if a.uninstall and not a.purge and any(
+        path not in (launcher, config/'install-receipt.json') for path in retained
+    ):
         LOG.info(
-            '\nApplication data remains. Use Purge Constellation data to review its removal.')
+            "\n"
+            "Application data remains. Use Purge Constellation data to review its removal.")
     if a.purge:
         if not PURGE_CHARACTER_DATA and (config/'characters.json').exists():
             LOG.info('\nCharacter data is preserved by the current policy.')
         if not a.uninstall:
-            LOG.info(
-                'Installed launcher, client and installation receipt are preserved.')
+            LOG.info('Installed launcher, client and installation receipt are preserved.')
     LOG.info('Dependencies, unrelated saves and other Amethyst mods are preserved.')
     if a.uninstall:
-        LOG.info('\nACTION REQUIRED — Restore or remove Steam launch options manually. Shared prefix dependencies are retained.\n')
-        if managed_plan:
-            name, path, enabled, plugin, active, _ = managed_plan
-            LOG.info('\nAmethyst — profile: %s', a.profile)
-            if plugin:
-                LOG.info('  * Disable %s', plugin)
-            if active:
-                LOG.info('  * Restore current deployment')
-            if enabled:
-                LOG.info('  * Disable "%s"', name)
-            LOG.info('  * Remove "%s"', name)
-            LOG.info('    %s', path)
-            if active:
-                LOG.info('  * Redeploy profile: %s', a.profile)
-            LOG.info(
-                '  Amethyst mods are not included in the optional file backup.')
+        LOG.info(
+            "\n"
+            "ACTION REQUIRED — Restore or remove Steam launch options manually. Shared prefix dependencies are retained.\n")
+    if managed_plan:
+        LOG.info('Amethyst mods are not included in the optional file backup.')
 
 
 def prepare_removal_backup(a, pfx, selected):
@@ -441,17 +447,23 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     extra = purge_plan(a.archive, config, session, planned) if a.purge else []
     actions = planned + extra
     selected = [action.destination for action in actions]
-    preview_removal(
-        a, planned, extra, selected, launcher, config, session,
-        mutable_launcher, managed_plan
-    )
+    report_removal_policy(a, config, session, launcher, selected, managed_plan)
+    managed_actions = removal.prepare_actions(managed_plan) if managed_plan else []
+    changes = managed_actions + actions
     if not selected and not managed_plan:
         LOG.info('Nothing eligible for removal.')
         return 0
     if a.dry_run:
+        preview_plan(ActionPlan(changes))
         LOG.info('Preview only; no files or mods removed or backed up.')
         return 0
     backup = prepare_removal_backup(a, pfx, selected)
+    execution = []
+    if a.backup and backup:
+        execution.append(BackupFiles(tuple(backup), a.backup_dir))
+    execution.extend(changes)
+    plan = ActionPlan(execution)
+    preview_plan(plan)
     action = (
         'uninstallation and data purge' if a.uninstall and a.purge else
         'uninstallation' if a.uninstall else
@@ -470,13 +482,7 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
         staging=removal.staging if removal else None,
         staging_roots=tuple(sorted(staging_roots))
     )
-    execution = []
-    if a.backup and backup:
-        execution.append(BackupFiles(tuple(backup), a.backup_dir))
-    if managed_plan:
-        execution.extend(removal.prepare_actions(managed_plan))
-    execution.extend(actions)
-    if not plan_execute(execution, context):
+    if not plan_execute(plan, context):
         return 1
     LOG.info('Completed: %d local file(s) removed%s.', len(selected),
              ' and one Amethyst mod removed' if managed_plan else '')
