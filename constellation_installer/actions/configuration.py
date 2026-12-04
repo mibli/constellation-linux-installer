@@ -126,6 +126,8 @@ class PrintManualLaunchOptions(Action):
     ['Print manual Steam launch options', 'launcher %command%']
     """
 
+    implicit = True
+
     options: str = field(repr=False)
 
     @property
