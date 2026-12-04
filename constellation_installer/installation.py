@@ -5,6 +5,7 @@ import re
 import shlex
 import struct
 from pathlib import Path
+from contextlib import ExitStack
 from dataclasses import dataclass, replace as dataclass_replace
 from typing import Optional, Tuple
 
@@ -13,8 +14,8 @@ from .amethyst import (
 )
 from .common import (
     FileObservation, LocalEnvironment, inspect_local, local_actions, observe_file,
-    backup_selection, launch_options,
-    replacement_paths, steam_options_plan
+    SteamEnvironment, backup_paths, launch_options,
+    replacement_paths, inspect_steam
 )
 from .actions import (
     ActionPlan, AlternativeAction, PrintManualLaunchOptions, SetSteamLaunchOptions,
@@ -27,8 +28,8 @@ from .payload import staged_payload_matches
 from .prerequisites import dependency_check, dependency_paths
 from .safety import closed_processes
 from .steam import APP
-from .terminal import confirm_overridable, preview_plan, preview_group, requirement_summary
-from .utils import confirm, require
+from .terminal import authorize_plan, requirement_summary
+from .utils import require
 
 LOG = logging.getLogger('constellation')
 
@@ -48,6 +49,7 @@ def verify_standalone_version(game, version):
 
 @dataclass(frozen=True)
 class ManagedEnvironment:
+    profile: str
     name: str
     installed: bool
     matches: bool
@@ -55,6 +57,8 @@ class ManagedEnvironment:
     deployed_profile: Optional[str]
     shared_profiles: Tuple[str, ...] = ()
     inspect_requirements: bool = False
+    read_only: bool = False
+    other_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -67,19 +71,17 @@ class InstallationEnvironment:
     obsolete_client_files: Tuple[str, ...] = ()
     manager_configured: bool = False
     managed: Optional[ManagedEnvironment] = None
-    steam: Optional[SetSteamLaunchOptions] = None
+    steam: Optional[SteamEnvironment] = None
 
 
 @dataclass(frozen=True)
 class InstallationDecisions:
-    profile: str = 'Default'
     update: bool = False
     with_ncrypt: bool = False
     allow_shared_update: bool = False
-    backup: bool = False
+    backup: bool = True
     backup_dir: Optional[Path] = None
-    configure_steam: bool = False
-    install: bool = True
+    configure_steam: bool = True
 
 
 def inspect_standalone_client(game, pfx, files):
@@ -128,6 +130,8 @@ def make_plan(environment, decisions):
         replacements = replacement_paths(client + local)
     else:
         managed = environment.managed
+        require(not managed.read_only, 'Selected mod is linked/read-only; update its owning profile instead')
+        require(not managed.other_enabled, 'Another Constellation mod is enabled; disable it first')
         require(not managed.installed or managed.matches or decisions.update,
                 'Existing mod differs; use --update for explicit replacement')
         if not managed.installed:
@@ -137,7 +141,7 @@ def make_plan(environment, decisions):
             require(not managed.shared_profiles or decisions.allow_shared_update,
                     'Replacement may affect other profiles; explicit --allow-shared-update required')
         client = managed_client_actions(
-            decisions.profile,
+            managed.profile,
             {'deploy_active': managed.deployment_active,
              'last_deployed_profile': managed.deployed_profile},
             managed.name, managed.matches, managed.installed and not managed.matches,
@@ -147,47 +151,34 @@ def make_plan(environment, decisions):
         )
         replacements = replacement_paths(local)
     actions = []
-    if decisions.install and decisions.backup and replacements:
-        from .common import BACKUP_TEMPLATE_SAVES, BACKUP_CHARACTER_DATA
-        paths = tuple(sorted({
-            path for path in replacements
-            if (path.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
-            and (path.name != 'characters.json' or BACKUP_CHARACTER_DATA)
-        }))
+    if decisions.backup:
+        paths = backup_paths(replacements)
         if paths:
             actions.append(BackupFiles(paths, decisions.backup_dir))
     actions.extend(client)
     actions.extend(local)
-    if decisions.install:
-        options = launch_options(environment.local.launcher, decisions.with_ncrypt)
-        manual = PrintManualLaunchOptions(options)
-        automatic = environment.steam
-        if decisions.configure_steam and automatic is not None:
-            require(automatic.options == options, 'Launch options changed after preview')
-            actions.append(AlternativeAction((automatic,), (manual,)))
-        else:
-            actions.append(manual)
+    options = launch_options(environment.local.launcher, decisions.with_ncrypt)
+    manual = PrintManualLaunchOptions(options)
+    automatic = environment.steam
+    if decisions.configure_steam and automatic is not None:
+        require(automatic.options == options, 'Launch options changed after preview')
+        actions.append(AlternativeAction((
+            SetSteamLaunchOptions(
+                automatic.path, automatic.snapshot, automatic.previous,
+                automatic.updated, automatic.options
+            ),
+        ), (manual,)))
+    else:
+        actions.append(manual)
     return ActionPlan(actions)
 
 
 def installation_decisions(a):
     return InstallationDecisions(
-        profile=getattr(a, 'profile', None), update=a.update, with_ncrypt=a.with_ncrypt,
-        allow_shared_update=a.allow_shared_update, backup=a.backup,
-        backup_dir=a.backup_dir, install=a.install
+        update=a.update, with_ncrypt=a.with_ncrypt,
+        allow_shared_update=a.allow_shared_update, backup=a.backup is not False,
+        backup_dir=a.backup_dir, configure_steam=not a.manual_steam
     )
-
-
-# ---- Shared installation authorization ----
-
-def prepare_install_backup(a, pfx, plan):
-    backup = backup_selection(
-        a, pfx, replacement_paths(plan))
-    if backup:
-        preview_group('Optional backup — files included', backup)
-        if a.backup is None:
-            a.backup = True if a.yes else confirm('Back up the listed files before replacement?', default=True)
-    return backup
 
 
 # ---- Amethyst discovery and client planning ----
@@ -210,7 +201,6 @@ def managed_staging(a, game, pfx):
               game, pfx, config, staging, '(current)', 'INSTALL' if a.install else 'CHECK')
     LOG.info('\nInstallation detected\n  Starfield: %s\n  Profile: %s\n  Deployment: %s',
              game, '(current)', data['deploy_mode'])
-    closed_processes()
     probe_lock(staging)
     return staging
 
@@ -246,13 +236,11 @@ def inspect_managed_profile(rpc, game, version):
     return catalogue, g, profiles, byname, ver, base
 
 
-def select_managed_client(a, files, profiles, current, mods):
-    base = a.profile
-    exists = any(profile['name'] == base for profile in profiles)
+def inspect_managed_client(mod_name, base, files, profiles, current, mods):
     possible = [x for x in current if x.get(
         'kind') == 'mod' and x['name'].casefold().startswith('constellation multiplayer')]
-    if a.mod_name:
-        name = a.mod_name
+    if mod_name:
+        name = mod_name
     elif len(possible) == 1:
         name = possible[0]['name']
     elif len(possible) > 1:
@@ -262,20 +250,16 @@ def select_managed_client(a, files, profiles, current, mods):
         name = 'Constellation Multiplayer'
     require(name not in ('', '.', '..') and Path(name).name ==
             name and '\\' not in name, 'Invalid mod name')
-    require(not any(x['name'] != name and x.get('enabled') for x in possible),
-            'Another Constellation mod is enabled; disable it first')
+    other_enabled = any(x['name'] != name and x.get('enabled') for x in possible)
     selected = next((x for x in current if x.get('kind')
                     == 'mod' and x['name'] == name), None)
     if selected:
         LOG.debug('Selected mod %s path from Amethyst mods.list: %s',
                   name, selected.get('path'))
-        require(not selected.get('link', {}).get(
-            'read_only'), 'Selected mod is linked/read-only; update its owning profile instead')
+    read_only = bool(selected and (selected.get('link') or {}).get('read_only'))
     same = bool(selected and selected.get('path')
                 and staged_payload_matches(files, Path(selected['path'])))
     replace = bool(selected and not same)
-    require(not replace or a.update,
-            'Existing mod differs; use --update for explicit replacement')
     affected = []
     if replace or not selected:
         for prof in profiles:
@@ -285,14 +269,7 @@ def select_managed_client(a, files, profiles, current, mods):
                 if row.get('kind') == 'mod' and row['name'] == name:
                     # Conservative: a same-named entry may be shared or linked.
                     affected.append(prof['name'])
-        if not selected:
-            require(
-                not affected, f'Mod name exists in other profiles {affected}; choose a different --mod-name or update the owner')
-        if replace and not exists:
-            affected.append(base)
-        require(not affected or a.allow_shared_update,
-                f'Replacement may affect profiles {affected}; explicit --allow-shared-update required')
-    return name, selected, same, replace, affected
+    return name, selected, same, tuple(affected), read_only, other_enabled
 
 
 def managed_client_actions(profile, g, name, same, replace, files, dependencies, catalogue, game):
@@ -315,119 +292,86 @@ def managed_client_actions(profile, g, name, same, replace, files, dependencies,
 
 # ---- Workflow orchestration ----
 
-def standalone(a, archive, game, pfx, files, version):
-    closed_processes()
-    staging_roots, manager_mods = manager_inventory(game, a.amethyst_config)
-    require(not manager_mods, 'Constellation is still managed by Amethyst: ' +
-            ', '.join(sorted(manager_mods))+'; remove it from the GUI first or use --amethyst')
-    if staging_roots:
-        LOG.warning("Amethyst is configured for Starfield, but no staged Constellation client was found.\n"
-                    "Manual installation is possible; later Amethyst deployments or restores may move\n"
-                    "these files. Amethyst integration is recommended for regular use.")
+def inspect_manual(a, game, pfx, files, version, local, roots, names):
+    require(not names, 'Constellation is still managed by Amethyst: ' + ', '.join(sorted(names)))
+    if roots:
+        LOG.warning('Amethyst is configured; later deployments may move standalone client files.')
     verify_standalone_version(game, version)
     dependency_check(game, pfx, version)
-    local = inspect_local(archive, game, pfx, files, a.with_ncrypt)
     client_files, obsolete = inspect_standalone_client(game, pfx, files)
-    environment = InstallationEnvironment(
+    return InstallationEnvironment(
         game, local, client_files=client_files, obsolete_client_files=obsolete,
-        manager_configured=bool(staging_roots)
+        manager_configured=bool(roots)
     )
-    decisions = installation_decisions(a)
-    plan = make_plan(environment, dataclass_replace(decisions, install=False))
-    if not a.install:
-        preview_plan(plan)
-        LOG.info('\nPreflight passed. No installation changes made.')
-        return 0
-    require(a.manual_client, 'Standalone installation requires --manual-client')
-    automatic = steam_options_plan(a, local.launcher)
-    prepare_install_backup(a, pfx, plan)
-    execution = make_plan(
-        dataclass_replace(environment, steam=automatic),
-        dataclass_replace(decisions, backup=a.backup, configure_steam=automatic is not None)
+
+
+def inspect_managed(a, rpc, game, pfx, files, version, local):
+    catalogue, g, profiles, byname, ver, base = inspect_managed_profile(rpc, game, version)
+    LOG.info('Current profile: %s', base)
+
+    def mods(profile):
+        return rpc.list_mods(APP, profile)
+
+    current = mods(base)
+    dependency_check(game, pfx, version, current)
+    name, selected, same, affected, read_only, other_enabled = inspect_managed_client(
+        a.mod_name, base, files, profiles, current, mods
     )
-    preview_plan(execution)
-    if not confirm_overridable(a, 'Do you want to continue with manual installation?',
-                               destructive=(bool(staging_roots) or bool(replacement_paths(plan)))):
-        LOG.info('Cancelled. No installation changes made.')
-        return 1
+    if affected:
+        LOG.warning('Shared profiles: %s', affected)
+    if g.get('deploy_active'):
+        require(g.get('last_deployed_profile') in byname,
+                'Unknown currently deployed profile; restore manually first')
+    if selected and 'mods.requirements.get' in catalogue:
+        requirement_summary(rpc.call('mods.requirements.get', {
+            'game': APP, 'profile': base, 'mods': [name]
+        }))
+    return InstallationEnvironment(
+        game, local, tuple(files), tuple(rel for _, rel in dependency_paths(version)),
+        managed=ManagedEnvironment(
+            base, name, bool(selected), same, bool(g.get('deploy_active')),
+            g.get('last_deployed_profile'), affected,
+            'mods.requirements.get' in catalogue, read_only, other_enabled
+        )
+    )
+
+
+def install(a, archive, game, pfx, files, version):
     closed_processes()
-    context = ExecutionContext(
-        game, pfx, ownership(game, pfx), staging_roots=tuple(sorted(staging_roots))
-    )
-    if not plan_execute(execution, context):
-        return 1
-    LOG.info('\nACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.\n')
-    return 0
-
-
-def managed_installation(a, archive, game, pfx, files, version):
-    staging = managed_staging(a, game, pfx)
-    dependencies = [rel for _, rel in dependency_paths(version)]
     local = inspect_local(archive, game, pfx, files, a.with_ncrypt)
-    command = shlex.split(a.amethyst_cli)
-    require(bool(command), 'Empty CLI command')
-    with Amethyst(command, job_timeout=a.job_timeout) as rpc:
-        catalogue, g, profiles, byname, ver, base = inspect_managed_profile(rpc, game, version)
-        a.profile = base
-        LOG.info('  Current profile: %s', base)
-        def mods(profile):
-            return rpc.list_mods(APP, profile)
-        current = mods(base)
-        dependency_check(game, pfx, version, current)
-        name, selected, same, replace, affected = select_managed_client(
-            a, files, profiles, current, mods
+    with ExitStack() as stack:
+        rpc = staging = None
+        if a.manual_client:
+            roots, names = manager_inventory(game, a.amethyst_config)
+            environment = inspect_manual(a, game, pfx, files, version, local, roots, names)
+        else:
+            staging = managed_staging(a, game, pfx)
+            roots = (staging,)
+            command = shlex.split(a.amethyst_cli)
+            require(command, 'Empty CLI command')
+            rpc = stack.enter_context(Amethyst(command, job_timeout=a.job_timeout))
+            environment = inspect_managed(a, rpc, game, pfx, files, version, local)
+        environment = dataclass_replace(environment, steam=inspect_steam(a, local.launcher))
+        plan = make_plan(environment, installation_decisions(a))
+        destructive = (
+            (a.manual_client and bool(roots))
+            or any(isinstance(action, ImportMod) and action.replace for action in plan)
+            or any(isinstance(action, WriteFile) and action.previous_sha256 is not None
+                   for action in plan)
         )
-        LOG.info('  [OK] Starfield %s', ver['version'])
-        LOG.info('  Client: %s %s', name,
-                 '(already matches)' if same else '(replace)' if replace else '(import)')
-        if affected:
-            LOG.warning('WARNING shared profiles: %s', affected)
-        if g.get('deploy_active'):
-            require(g.get('last_deployed_profile') in byname,
-                    'Unknown currently deployed profile; restore manually first')
-        if selected and 'mods.requirements.get' in catalogue:
-            report = rpc.call('mods.requirements.get', {
-                              'game': APP, 'profile': base, 'mods': [name]})
-            requirement_summary(report)
-        environment = InstallationEnvironment(
-            game, local, tuple(files), tuple(dependencies),
-            managed=ManagedEnvironment(
-                name, bool(selected), same, bool(g.get('deploy_active')),
-                g.get('last_deployed_profile'), tuple(affected),
-                'mods.requirements.get' in catalogue
-            )
-        )
-        decisions = installation_decisions(a)
-        plan = make_plan(environment, dataclass_replace(decisions, install=False))
-        if not a.install:
-            preview_plan(plan)
-            LOG.info('\nPreflight passed. No installation changes made.')
-            LOG.debug('Amethyst may maintain its own job history.')
-            return 0
-        automatic = steam_options_plan(a, local.launcher)
-        local_plan = local_actions(local, a.update, a.with_ncrypt)
-        if replace or bool(replacement_paths(local_plan)):
-            LOG.warning(
-                'Replacement is permanent. Amethyst mods are not included in the installer backup.')
-        prepare_install_backup(a, pfx, local_plan)
-        execution = make_plan(
-            dataclass_replace(environment, steam=automatic),
-            dataclass_replace(decisions, backup=a.backup, configure_steam=automatic is not None)
-        )
-        preview_plan(execution)
-        if not confirm_overridable(a, 'Do you want to continue with the listed installation changes?',
-                                   destructive=(replace or bool(replacement_paths(local_plan)))):
-            LOG.info('Cancelled. No installation changes made.')
-            return 1
-        closed_processes()
-        probe_lock(staging)
+        if destructive and not a.manual_client:
+            LOG.warning('Amethyst mods are not included in the application backup.')
+        plan = authorize_plan(a, plan, 'Proceed with installation?', destructive=destructive)
+        if plan is None:
+            return 0 if a.dry_run else 1
         context = ExecutionContext(
             game, pfx, ownership(game, pfx), rpc=rpc, staging=staging,
-            staging_roots=(staging,)
+            staging_roots=tuple(sorted(roots))
         )
-        if not plan_execute(execution, context):
-            return 1
-        LOG.info(
-            'Installation completed. Amethyst owns client deployment; use it for updates/removal.')
-    LOG.info('\nRemove launch options before single-player. Do not use launcher update/uninstall on Amethyst-owned files.\n')
-    return 0
+        closed_processes()
+        plan_execute(plan, context)
+        if a.manual_client:
+            LOG.info('ACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt.')
+        else:
+            LOG.info('Installation completed. Amethyst owns client deployment.')
+        return 0
