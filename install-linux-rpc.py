@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Experimental Constellation installer for Steam/Proton. Python 3.9+.
-Default: interactive wizard on a terminal; otherwise checks (diagnostic log only).
+Default: install with confirmation; use --check for preflight only.
 No downloads or registry edits. Steam config edits are optional and offline only.
 """
 import sys
@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 from constellation_installer import cli, compatibility, steam
+from constellation_installer.amethyst import manager_inventory
 from constellation_installer.common import apply_common, backup_files, common_plan, launch_options
 from constellation_installer.exceptions import (
     AmethystConfigurationRequired, GameSelectionRequired, GameVersionRequired,
@@ -51,6 +52,10 @@ def amethyst_main():
     archive = a.archive.expanduser().resolve()
     files = payload(archive)
     version = release_version(archive, a.game_version)
+    if not a.manual_client:
+        roots, _ = manager_inventory(game, a.amethyst_config)
+        require(roots, 'No Amethyst configuration detected; use --manual-client for standalone installation')
+        a.amethyst = True
     if not a.amethyst:
         return standalone(a, archive, game, pfx, files, version)
     return managed_installation(a, archive, game, pfx, files, version)
