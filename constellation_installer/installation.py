@@ -123,7 +123,12 @@ def standalone_client_actions(environment, decisions):
 
 
 def make_plan(environment, decisions):
-    """Build the complete action sequence from observations and user decisions."""
+    """Build the complete action sequence from observations and user decisions.
+
+    >>> environment = InstallationEnvironment(Path('/game'), LocalEnvironment(Path('/launcher'), ()))
+    >>> isinstance(make_plan(environment, InstallationDecisions()), ActionPlan)
+    True
+    """
     local = local_actions(environment.local, decisions.update, decisions.with_ncrypt)
     if environment.managed is None:
         client = standalone_client_actions(environment, decisions)
