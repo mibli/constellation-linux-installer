@@ -28,11 +28,15 @@ package=constellation_installer
 [[ ! -L "$target/$package" ]] || fail 'Remove the existing package directory symlink before deployment.'
 [[ ! -e "$target/$package" || -d "$target/$package" ]] || fail "$package is not a directory."
 module_files=(
-    __init__.py actions.py amethyst.py backup.py cli.py common.py
-    compatibility.py config_actions.py exceptions.py installation.py
-    local_actions.py managed_actions.py payload.py prerequisites.py
+    __init__.py amethyst.py backup.py cli.py common.py
+    compatibility.py exceptions.py installation.py payload.py prerequisites.py
     removal.py rpc.py safety.py steam.py terminal.py utils.py
+    actions/__init__.py actions/base.py actions/local.py actions/managed.py
+    actions/configuration.py
 )
+[[ ! -L "$target/$package/actions" ]] || fail 'Remove the existing actions directory symlink before deployment.'
+[[ ! -e "$target/$package/actions" || -d "$target/$package/actions" ]] || fail 'actions is not a directory.'
+[[ ! -L "$repo/$package/actions" ]] || fail 'Linked action source directory.'
 for f in "${module_files[@]}"; do
     [[ -f "$repo/$package/$f" && ! -L "$repo/$package/$f" ]] || fail "Missing or linked module: $f"
     [[ ! -d "$target/$package/$f" ]] || fail "Destination is a directory: $package/$f"
@@ -76,7 +80,7 @@ copy_file() {
     tmp=''
     printf 'Deployed: %s\n' "${dst#"$target/"}"
 }
-mkdir -p -- "$target/$package"
+mkdir -p -- "$target/$package/actions"
 for f in "${module_files[@]}"; do
     copy_file "$repo/$package/$f" "$target/$package/$f" 644
 done
