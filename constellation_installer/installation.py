@@ -15,9 +15,10 @@ from .common import (
 )
 from .actions import (
     DeployProfile, ImportMod, ManagedContext, RestoreDeployment,
-    SetModEnabled, SetPluginEnabled, WriteFile, ownership, plan_execute
+    SetModEnabled, SetPluginEnabled, VerifyDeployment, VerifyDeploymentState,
+    VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership, plan_execute
 )
-from .payload import make_archive, staged_payload_matches, verify_payload
+from .payload import make_archive, staged_payload_matches
 from .prerequisites import dependency_check, dependency_paths
 from .safety import closed_processes
 from .steam import APP
@@ -244,55 +245,34 @@ def managed_installation(a, archive, game, pfx, files, version):
         if a.backup and backup:
             execute_backup(a, game, pfx, backup)
         # Do not acquire or hold the lock during RPC. The manager owns it.
-        fresh = rpc.get_game(APP)
-        require((fresh.get('deploy_active'), fresh.get('last_deployed_profile')) == (g.get(
-            'deploy_active'), g.get('last_deployed_profile')), 'Deployment changed after preflight; rerun checks')
         context = ManagedContext(rpc, staging)
-        actions = []
+        actions = [
+            VerifyDeploymentState(APP, a.profile, g.get('deploy_active'),
+                                  g.get('last_deployed_profile'))
+        ]
         if g.get('deploy_active'):
             actions.append(RestoreDeployment(APP, g['last_deployed_profile']))
         if not same:
             client_zip = make_archive(files)
             actions.append(ImportMod(APP, a.profile, name, client_zip, replace))
-        # Authorization covers the previewed changes only.
-        if not plan_execute(actions, context):
-            return 1
-        scope = {'game': APP, 'profile': a.profile}
-        current = mods(a.profile)
-        row = next((x for x in current if x.get('kind')
-                   == 'mod' and x['name'] == name), None)
-        require(row and row.get('path'),
-                'Amethyst did not report expected installed mod; inspect manager')
-        require(staged_payload_matches(files, Path(
-            row['path'])), 'Staged mod does not match expected Data-relative layout; inspect before deployment')
-        if 'mods.requirements.get' in catalogue:
-            requirements = rpc.call('mods.requirements.get', {
-                                    **scope, 'mods': [name]})
-            requirement_summary(requirements)
-        actions = []
-        if not row.get('enabled'):
-            actions.append(SetModEnabled(APP, a.profile, name, True))
-        if not plan_execute(actions, context):
-            return 1
-        # Let the API validate the plugin name; inventory first for diagnosis.
-        rpc.list_plugins(scope)
-        actions = [
+        actions.extend([
+            VerifyStagedPayload(APP, a.profile, name, tuple(files),
+                                'mods.requirements.get' in catalogue),
+            SetModEnabled(APP, a.profile, name, True),
+            VerifyPluginInventory(APP, a.profile),
             SetPluginEnabled(APP, a.profile, 'ConstellationMP.esm', True),
-            DeployProfile(APP, a.profile)
-        ]
+            DeployProfile(APP, a.profile),
+            VerifyDeployment(game, tuple(files), tuple(dependencies))
+        ])
         if not plan_execute(actions, context):
             return 1
-        missing = verify_payload(files, game)
-        require(not missing, 'Deployment hash mismatch/missing: ' +
-                ', '.join(missing))
-        for rel in dependencies:
-            require((game/rel).is_file(),
-                    f'Dependency missing after target deployment: {rel}; enable in target profile and redeploy')
-        require(not (game/'Data/SFSE/Plugins/ConstellationPlugin.dll').exists(),
-                'Legacy client appeared after deployment')
         # Recheck common files after RPC operations. No cross-system transaction is claimed.
-        launcher, plan = common_plan(
+        fresh_launcher, fresh_plan = common_plan(
             archive, game, pfx, files, a.update, a.with_ncrypt)
+        require(
+            fresh_launcher == launcher and fresh_plan == plan,
+            'Local installation plan changed during deployment; rerun preview'
+        )
         closed_processes()
         probe_lock(staging)
         apply_common(plan, pfx, game)
