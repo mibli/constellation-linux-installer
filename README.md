@@ -26,7 +26,7 @@ From the repository:
 ./deploy.sh "/path/to/extracted/Constellation-Setup-vNNN"
 ```
 
-This copies `install-linux-rpc.py` and `README-LINUX.md` into the release
+This copies `install-linux-rpc.py`, `constellation_installer/` and `README-LINUX.md` into the release
 root, replacing previous copies (or development symlinks) without modifying
 the upstream Windows installer or mod files. It does not install the mod.
 Then, in the extracted release:
@@ -55,13 +55,14 @@ The preview writes a diagnostic log but does not deploy or remove files.
 README.md             Repository and maintainer instructions
 README-LINUX.md       Player instructions (deployed into the release)
 deploy.sh             Copy the Linux overlay to an extracted release
-install-linux-rpc.py  Installer and interactive wizard
+install-linux-rpc.py  Installer entry point and workflows
+constellation_installer/  CLI, integrations and shared capabilities
 linux-compat/         Historical, optional NCrypt backport and build materials
 tests/                Isolated regression tests (not deployed)
 ```
 
 Keep the original mod archives, local logs, credentials, backups and private
-configuration outside the repository. Development symlinks remain supported;
+configuration outside the repository. Development entry-point symlinks require the package to be importable; deploy.sh copies it alongside the script.
 when distributing an archive, use real files rather than symlinks. The
 script does not remove any pre-existing `linux-compat/` directory; omit it
 from new standard release archives.
@@ -99,9 +100,12 @@ and provide access to the corresponding source as required by the license.
 ## Development checks
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 tests/run.py
 bash -n deploy.sh
 ```
+
+The runner includes unit tests and doctests, buffering output and installer
+logs so successful tests stay quiet and failures retain diagnostics.
 
 These tests use temporary directories and do not touch Steam or Amethyst.
 Full installation, update and removal still require integration testing on an
