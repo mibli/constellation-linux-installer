@@ -14,16 +14,16 @@ from .common import (
     replacement_paths, steam_configuration_action, steam_options_plan
 )
 from .actions import (
-    BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
+    ActionPlan, BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
     SetModEnabled, SetPluginEnabled, VerifyDeployment, VerifyDeploymentState,
     VerifyLocalPlan, VerifyPluginInventory, VerifyStagedPayload, WriteFile, ownership,
     plan_execute
 )
-from .payload import make_archive, staged_payload_matches
+from .payload import staged_payload_matches
 from .prerequisites import dependency_check, dependency_paths
 from .safety import closed_processes
 from .steam import APP
-from .terminal import confirm_overridable, install_preview, preview_group, requirement_summary
+from .terminal import confirm_overridable, preview_plan, preview_group, requirement_summary
 from .utils import confirm, require, sha
 
 LOG = logging.getLogger('constellation')
@@ -198,8 +198,7 @@ def managed_client_actions(profile, g, name, same, replace, files, dependencies,
     if g.get('deploy_active'):
         actions.append(RestoreDeployment(APP, g['last_deployed_profile']))
     if not same:
-        client_zip = make_archive(files)
-        actions.append(ImportMod(APP, profile, name, client_zip, replace))
+        actions.append(ImportMod(APP, profile, name, tuple(files), replace))
     actions.extend([
         VerifyStagedPayload(APP, profile, name, tuple(files),
                             'mods.requirements.get' in catalogue),
@@ -229,13 +228,20 @@ def standalone(a, archive, game, pfx, files, version):
         archive, game, pfx, files, a.update, a.with_ncrypt)
     client = standalone_client_plan(game, pfx, files, a.update, staging_roots)
     plan = client+plan
-    install_preview(plan)
     if not a.install:
+        preview_plan(ActionPlan(plan))
         LOG.info('\nPreflight passed. No installation changes made.')
         return 0
     require(a.manual_client, 'Standalone installation requires --manual-client')
     steam_action = steam_configuration_action(a, launcher, steam_options_plan(a, launcher))
     backup = prepare_install_backup(a, pfx, plan)
+    actions = []
+    if a.backup and backup:
+        actions.append(BackupFiles(tuple(backup), a.backup_dir))
+    actions.extend(plan)
+    actions.append(steam_action)
+    execution = ActionPlan(actions)
+    preview_plan(execution)
     if not confirm_overridable(a, 'Do you want to continue with manual installation?',
                                destructive=(bool(staging_roots) or bool(replacement_paths(plan)))):
         LOG.info('Cancelled. No installation changes made.')
@@ -247,12 +253,7 @@ def standalone(a, archive, game, pfx, files, version):
     context = ExecutionContext(
         game, pfx, ownership(game, pfx), staging_roots=tuple(sorted(staging_roots))
     )
-    actions = []
-    if a.backup and backup:
-        actions.append(BackupFiles(tuple(backup), a.backup_dir))
-    actions.extend(plan)
-    actions.append(steam_action)
-    if not plan_execute(actions, context):
+    if not plan_execute(execution, context):
         return 1
     LOG.info('\nACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.\n')
     return 0
@@ -278,21 +279,24 @@ def managed_installation(a, archive, game, pfx, files, version):
         LOG.info('  [OK] Starfield %s', ver['version'])
         LOG.info('  Client: %s %s', name,
                  '(already matches)' if same else '(replace)' if replace else '(import)')
-        LOG.info(
-            '\nPlanned Amethyst changes\n  Enable Constellation and its ESM plugin\n  Deploy profile: %s', a.profile)
         if affected:
             LOG.warning('WARNING shared profiles: %s', affected)
         if g.get('deploy_active'):
             require(g.get('last_deployed_profile') in byname,
                     'Unknown currently deployed profile; restore manually first')
-            LOG.info('  Restore current deployment first: %s',
-                     g['last_deployed_profile'])
-        install_preview(plan)
         if selected and 'mods.requirements.get' in catalogue:
             report = rpc.call('mods.requirements.get', {
                               'game': APP, 'profile': base, 'mods': [name]})
             requirement_summary(report)
+        client_actions = managed_client_actions(
+            a.profile, g, name, same, replace, files, dependencies, catalogue, game
+        )
+        client_actions.append(VerifyLocalPlan(
+            archive, tuple(files), a.update, a.with_ncrypt, launcher, tuple(plan)
+        ))
+        client_actions.extend(plan)
         if not a.install:
+            preview_plan(ActionPlan(client_actions))
             LOG.info('\nPreflight passed. No installation changes made.')
             LOG.debug('Amethyst may maintain its own job history.')
             return 0
@@ -301,6 +305,13 @@ def managed_installation(a, archive, game, pfx, files, version):
             LOG.warning(
                 'Replacement is permanent. Amethyst mods are not included in the installer backup.')
         backup = prepare_install_backup(a, pfx, plan)
+        actions = []
+        if a.backup and backup:
+            actions.append(BackupFiles(tuple(backup), a.backup_dir))
+        actions.extend(client_actions)
+        actions.append(steam_action)
+        execution = ActionPlan(actions)
+        preview_plan(execution)
         if not confirm_overridable(a, 'Do you want to continue with the listed installation changes?',
                                    destructive=(replace or bool(replacement_paths(plan)))):
             LOG.info('Cancelled. No installation changes made.')
@@ -311,18 +322,7 @@ def managed_installation(a, archive, game, pfx, files, version):
             game, pfx, ownership(game, pfx), rpc=rpc, staging=staging,
             staging_roots=(staging,)
         )
-        actions = []
-        if a.backup and backup:
-            actions.append(BackupFiles(tuple(backup), a.backup_dir))
-        actions.extend(managed_client_actions(
-            a.profile, g, name, same, replace, files, dependencies, catalogue, game
-        ))
-        actions.append(VerifyLocalPlan(
-            archive, tuple(files), a.update, a.with_ncrypt, launcher, tuple(plan)
-        ))
-        actions.extend(plan)
-        actions.append(steam_action)
-        if not plan_execute(actions, context):
+        if not plan_execute(execution, context):
             return 1
         LOG.info(
             'Installation completed. Amethyst owns client deployment; use it for updates/removal.')
