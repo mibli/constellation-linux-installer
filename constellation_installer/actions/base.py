@@ -20,6 +20,10 @@ class ConfirmationRequired(InstallerError):
     """An action needs authorization before making any changes."""
 
 
+class ActionNotRequired(InstallerError):
+    """The desired state already exists; skip before mutation."""
+
+
 class Action(ABC):
     """An inspectable operation with a separate, non-mutating check phase."""
 
@@ -50,15 +54,19 @@ def plan_execute(plan, context, confirm_action=None):
     """
     for action in plan:
         try:
-            action.check(context)
-        except ConfirmationRequired as exc:
-            if confirm_action is None or not confirm_action(action, exc):
-                LOG.info(
-                    "Action declined: %s\n"
-                    "Remaining actions will not be executed.",
-                    action.description)
-                return False
-            action.check(context, confirmed=True)
+            try:
+                action.check(context)
+            except ConfirmationRequired as exc:
+                if confirm_action is None or not confirm_action(action, exc):
+                    LOG.info(
+                        "Action declined: %s\n"
+                        "Remaining actions will not be executed.",
+                        action.description)
+                    return False
+                action.check(context, confirmed=True)
+        except ActionNotRequired as exc:
+            LOG.debug('Skipping %s: %s', action.description, exc)
+            continue
 
         LOG.info('%s', action.description)
         action.execute(context)
