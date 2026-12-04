@@ -23,10 +23,6 @@ class ActionNotRequired(InstallerError):
     """The desired state already exists; skip before mutation."""
 
 
-class AlternativeRequired(InstallerError):
-    """Explicitly permit a pre-authorized fallback; never implies rollback."""
-
-
 class Action(ABC):
     """An inspectable operation with a separate, non-mutating check phase."""
 
@@ -91,55 +87,6 @@ class ActionPlan:
             yield f'{number}. {next(lines)}'
             for line in lines:
                 yield f'   {line}'
-
-
-@dataclass(frozen=True, init=False)
-class AlternativeAction(Action):
-    """Try ordered, authorized action subsets using the same executor.
-
-    Only AlternativeRequired permits fallback. Completed side effects are
-    retained; all other exceptions stop execution.
-
-    >>> from .configuration import PrintManualLaunchOptions
-    >>> action = PrintManualLaunchOptions('%command%')
-    >>> AlternativeAction((action,)).alternatives == (ActionPlan([action]),)
-    True
-    >>> AlternativeAction(())
-    Traceback (most recent call last):
-        ...
-    ValueError: Expected nonempty alternative action subsets
-    """
-
-    alternatives: tuple
-
-    def __init__(self, *alternatives):
-        branches = tuple(ActionPlan(branch) for branch in alternatives)
-        if not branches or any(not branch for branch in branches):
-            raise ValueError('Expected nonempty alternative action subsets')
-        object.__setattr__(self, 'alternatives', branches)
-
-    @property
-    def description(self):
-        return 'Execute first viable authorized alternative'
-
-    def preview(self):
-        yield self.description
-        for number, branch in enumerate(self.alternatives, 1):
-            lines = tuple(branch.preview())
-            if not lines:
-                continue
-            yield f'Alternative {number}:'
-            for line in lines:
-                yield f'  {line}'
-
-    def execute(self, context):
-        # The outer executor holds no resources for this composite action.
-        for branch in self.alternatives:
-            try:
-                return plan_execute(branch, context)
-            except AlternativeRequired as exc:
-                LOG.warning('Alternative unavailable: %s', exc)
-        raise PrerequisiteNotMet('No viable authorized alternative')
 
 
 def plan_execute(plan, context):
