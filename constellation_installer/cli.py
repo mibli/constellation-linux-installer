@@ -54,7 +54,7 @@ def parse_args(archive_root, version):
                         help='Skip application file backups')
     parser.set_defaults(backup=None)
     parser.add_argument('--backup-dir', type=Path,
-                   help='Parent directory for opt-in backups')
+                   help='Parent directory for application backups')
     parser.add_argument('--destructive', action='store_true',
                    help='With --yes, explicitly authorize replacement/removal/purge without prompts')
     parser.add_argument('--yes', action='store_true')
@@ -80,8 +80,8 @@ def action_name(args):
 
 
 def validate_args(args, require):
-    require(not args.set_steam_launch_options or args.install,
-            '--set-steam-launch-options requires installation')
+    require(not args.set_steam_launch_options or (args.install and not args.manual_steam),
+            '--set-steam-launch-options requires installation without --manual-steam')
     require(not args.purge or not (args.check or args.install),
             '--purge cannot be combined with --check or --install')
     require(not args.backup_dir or args.backup is not False, '--backup-dir conflicts with --no-backup')
