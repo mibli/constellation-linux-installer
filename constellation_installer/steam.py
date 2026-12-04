@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from .exceptions import GameSelectionRequired, PrefixSelectionRequired, SteamConfigurationRequired
@@ -284,3 +285,30 @@ def launch_options_backup_data(path, old, options, appid=APP):
         'original': {'present': old is not None, 'value': old},
         'replacement': options,
     }
+
+def apply_launch_options(path, snapshot, updated):
+    """Apply a prepared VDF edit only if Steam remains offline and unchanged.
+
+    The caller must persist the original options before invoking this operation.
+    """
+    require(not steam_running(), 'Steam started after the preview')
+    require(steam_config_snapshot(path) == snapshot,
+            'Steam config changed after the preview')
+    if updated == snapshot[0]:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(updated)
+            os.fchown(output.fileno(), -1, snapshot[1][7])
+            os.fchmod(output.fileno(), snapshot[1][5] & 0o777)
+            output.flush()
+            os.fsync(output.fileno())
+            require(
+                steam_config_snapshot(path) == snapshot
+                and not steam_running(),
+                'Steam or its config changed before replacement'
+            )
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
