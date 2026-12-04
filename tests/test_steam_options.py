@@ -89,6 +89,20 @@ class SteamOptionsTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), fixture())
         self.assertEqual(self.backups(), [])
 
+    def test_single_login_without_most_recent(self):
+        """A sole known login needs no MostRecent marker to identify its userdata."""
+        login = self.root/'config/loginusers.vdf'
+        login.write_text('"users" { "76561197960278073" { } }')
+        self.assertEqual(steam.steam_config_path(self.root), self.config)
+
+    def test_multiple_logins_without_most_recent(self):
+        """Multiple known logins without an active marker remain ambiguous."""
+        login = self.root/'config/loginusers.vdf'
+        login.write_text(
+            '"users" { "76561197960278073" { } "76561197960311406" { } }'
+        )
+        self.assertIsNone(inspect_steam(self.args, self.launcher))
+
     def test_current_account(self):
         """Other userdata directories do not override the most recent login."""
         other = self.root/'userdata/45678/config/localconfig.vdf'
