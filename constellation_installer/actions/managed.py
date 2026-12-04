@@ -10,6 +10,7 @@ from pathlib import Path
 from .base import Action, ActionNotRequired
 from ..amethyst import probe_lock
 from ..safety import closed_processes
+from ..payload import make_archive
 from ..utils import require
 
 
@@ -115,7 +116,7 @@ class DeployProfile(ManagedAction):
 @dataclass(frozen=True)
 class ImportMod(ManagedAction):
     name: str
-    archive: Path
+    files: tuple
     replace: bool = False
 
     @property
@@ -125,12 +126,13 @@ class ImportMod(ManagedAction):
 
     def check(self, context, *, confirmed=False):
         super().check(context, confirmed=confirmed)
-        require(self.archive.is_file(), f'Mod archive missing: {self.archive}')
+        require(bool(self.files), 'Client payload is empty')
 
     def execute(self, context):
+        archive = make_archive(self.files)
         context.rpc.job('downloads.install.start', {
             **self.scope,
-            'archive_path': str(self.archive),
+            'archive_path': str(archive),
             'name': self.name,
             'if_exists': 'replace' if self.replace else 'fail',
             'installer_policy': 'reject',
