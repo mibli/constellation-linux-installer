@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from .base import Action
+from .base import Action, ActionPlan
 from .context import Resource
 from .managed import ManagedAction
 from ..payload import staged_payload_matches, verify_payload
@@ -96,7 +96,7 @@ class VerifyLocalPlan(Action):
     update: bool
     with_ncrypt: bool
     launcher: Path
-    actions: tuple
+    actions: ActionPlan
 
     needs = (Resource.LOCAL_FILES,)
 
@@ -113,7 +113,7 @@ class VerifyLocalPlan(Action):
             self.update, self.with_ncrypt
         )
         require(
-            launcher == self.launcher and tuple(actions) == self.actions,
+            launcher == self.launcher and ActionPlan(actions) == self.actions,
             'Local installation plan changed during deployment; rerun preview'
         )
 
@@ -134,11 +134,16 @@ class VerifyClientRemoved(Action):
 @dataclass(frozen=True)
 class VerifyRemovalPlan(Action):
     removal: object
-    approved: tuple
+    approved: object
 
     @property
     def description(self):
         return 'Verify authorized Amethyst removal plan'
+
+    def preview(self):
+        yield self.description
+        yield f'Mod: {self.approved.name}'
+        yield f'Path: {self.approved.path}'
 
     def execute(self, context):
         require(self.removal.plan() == self.approved,
