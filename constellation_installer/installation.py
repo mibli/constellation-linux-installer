@@ -11,7 +11,7 @@ from .amethyst import (
 )
 from .common import (
     backup_selection, common_plan,
-    finish_steam_options, replacement_paths, steam_options_plan
+    replacement_paths, steam_configuration_action, steam_options_plan
 )
 from .actions import (
     BackupFiles, DeployProfile, ExecutionContext, ImportMod, RestoreDeployment,
@@ -76,7 +76,7 @@ def standalone(a, archive, game, pfx, files, version):
         LOG.info('\nPreflight passed. No installation changes made.')
         return 0
     require(a.manual_client, 'Standalone installation requires --manual-client')
-    steam_plan = steam_options_plan(a, launcher)
+    steam_action = steam_configuration_action(a, launcher, steam_options_plan(a, launcher))
     backup = backup_selection(
         a, pfx, replacement_paths(plan))
     if backup:
@@ -98,10 +98,10 @@ def standalone(a, archive, game, pfx, files, version):
     if a.backup and backup:
         actions.append(BackupFiles(tuple(backup), a.backup_dir))
     actions.extend(plan)
+    actions.append(steam_action)
     if not plan_execute(actions, context):
         return 1
     LOG.info('\nACTION REQUIRED — Enable ConstellationMP.esm in Starfield Plugins.txt before launch; standalone plugin activation is manual.\n')
-    finish_steam_options(a, launcher, steam_plan)
     return 0
 
 
@@ -232,7 +232,7 @@ def managed_installation(a, archive, game, pfx, files, version):
             LOG.info('\nPreflight passed. No installation changes made.')
             LOG.debug('Amethyst may maintain its own job history.')
             return 0
-        steam_plan = steam_options_plan(a, launcher)
+        steam_action = steam_configuration_action(a, launcher, steam_options_plan(a, launcher))
         if replace or bool(replacement_paths(plan)):
             LOG.warning(
                 'Replacement is permanent. Amethyst mods are not included in the installer backup.')
@@ -277,10 +277,10 @@ def managed_installation(a, archive, game, pfx, files, version):
             archive, tuple(files), a.update, a.with_ncrypt, launcher, tuple(plan)
         ))
         actions.extend(plan)
+        actions.append(steam_action)
         if not plan_execute(actions, context):
             return 1
         LOG.info(
             'Installation completed. Amethyst owns client deployment; use it for updates/removal.')
-    finish_steam_options(a, launcher, steam_plan)
     LOG.info('\nRemove launch options before single-player. Do not use launcher update/uninstall on Amethyst-owned files.\n')
     return 0
