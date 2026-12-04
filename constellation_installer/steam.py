@@ -1,0 +1,275 @@
+"""Steam library, Proton prefix and offline configuration access."""
+
+import logging
+import os
+import re
+from pathlib import Path
+
+LOG = logging.getLogger("constellation")
+APP = "1716740"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def vdf(path):
+    """Parse quoted Steam KeyValues, including nested objects and comments."""
+    tokens = re.findall(r'"(?:\\.|[^"\\])*"|//[^\n]*|[{}]|[^\s{}"]+',
+                        path.read_text(encoding='utf-8-sig'))
+    tokens = iter(t for t in tokens if not t.startswith('//'))
+
+    def decode(t):
+        return re.sub(r'\\([\\"])', r'\1', t[1:-1]) if t.startswith('"') else t
+
+    def obj(nested=False):
+        result = {}
+        for k in tokens:
+            if k == '}':
+                if not nested:
+                    raise ValueError('Unexpected closing brace')
+                return result
+            val = next(tokens, None)
+            if val is None or val == '}':
+                raise ValueError('Incomplete VDF')
+            result[decode(k)] = obj(True) if val == '{' else decode(val)
+        if nested:
+            raise ValueError('Unclosed VDF object')
+        return result
+    return obj()
+
+
+def discover(root_override=None):
+    home = Path.home()
+    roots = [root_override] if root_override else [home/'.steam/steam', home/'.steam/root',
+                                                   Path(os.environ.get('XDG_DATA_HOME', str(
+                                                       home/'.local/share')))/'Steam',
+                                                   home/'.var/app/com.valvesoftware.Steam/data/Steam',
+                                                   home/'.var/app/com.valvesoftware.Steam/.local/share/Steam']
+    games, libraries, seen = {}, set(), set()
+    for root in roots:
+        LOG.debug("Steam root candidate (%s): %s",
+                  "--steam-root" if root_override else "standard location", root)
+        root = root.expanduser().resolve()
+        if root in seen or not root.is_dir():
+            LOG.debug("Steam root skipped (duplicate or missing): %s", root)
+            continue
+        LOG.debug("Steam root accepted: %s", root)
+        seen.add(root)
+        libs = {root}
+        for cfg in (root/'steamapps/libraryfolders.vdf', root/'config/libraryfolders.vdf'):
+            if not cfg.is_file():
+                LOG.debug("Steam library configuration absent: %s", cfg)
+                continue
+            LOG.debug("Reading Steam library configuration: %s", cfg)
+            data = vdf(cfg)
+            data = data.get('libraryfolders', data.get('LibraryFolders', {}))
+            for k, item in data.items():
+                if not k.isdigit():
+                    continue
+                p = item.get('path') if isinstance(item, dict) else item
+                if p:
+                    lib_path = Path(p).expanduser().resolve()
+                    LOG.debug(
+                        "Steam library %s discovered from %s (entry %s)", lib_path, cfg, k)
+                    libs.add(lib_path)
+        libraries.update(libs)
+        for lib in libs:
+            manifest = lib/'steamapps'/f'appmanifest_{APP}.acf'
+            if not manifest.is_file():
+                LOG.debug("Starfield manifest absent: %s", manifest)
+                continue
+            LOG.debug("Reading Starfield manifest: %s", manifest)
+            state = vdf(manifest).get('AppState', {})
+            if state.get('appid') != APP or not state.get('installdir'):
+                continue
+            game = (lib/'steamapps/common'/state['installdir']).resolve()
+            if (game/'Starfield.exe').is_file():
+                games[game] = lib
+                LOG.debug('Starfield path %s derived from %s (installdir=%s)',
+                          game, manifest, state['installdir'])
+            else:
+                LOG.debug('Starfield executable absent: %s',
+                          game/'Starfield.exe')
+    return games, libraries
+
+
+def winpath(pfx, path):
+    path = path.resolve()
+    try:
+        return 'C:/' + path.relative_to((pfx/'drive_c').resolve()).as_posix()
+    except ValueError:
+        pass
+    z = pfx/'dosdevices/z:'
+    if not z.exists():
+        raise ValueError(
+            'No Z: drive mapping; configure it or use a custom mapping.')
+    return 'Z:/' + path.relative_to(z.resolve()).as_posix()
+
+
+def steam_running():
+    """Conservative process snapshot; Steam must stay closed during the edit."""
+    names = {b'steam', b'steam.exe', b'steam.sh', b'steamwebhelper', b'steamwebhelper.exe',
+             b'steam-runtime-launcher-service'}
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            comm = (proc/'comm').read_bytes().strip().lower()
+            args = (proc/'cmdline').read_bytes().split(b'\0')
+            basenames = {arg.rsplit(b'/', 1)[-1].lower() for arg in args[:2]}
+            if comm in names or comm == b'steam-runtime-l' or basenames & names:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Unreadable same-user process: cannot establish safe offline state.
+            return True
+    return False
+
+
+def steam_config_path(a):
+    home = Path.home()
+    roots = [a.steam_root] if a.steam_root else [home/'.steam/steam', home/'.steam/root',
+                                                 Path(os.environ.get('XDG_DATA_HOME', str(
+                                                     home/'.local/share')))/'Steam',
+                                                 home/'.var/app/com.valvesoftware.Steam/data/Steam',
+                                                 home/'.var/app/com.valvesoftware.Steam/.local/share/Steam']
+    paths = set()
+    for root in {p.expanduser().resolve() for p in roots}:
+        for path in (root/'userdata').glob('*/config/localconfig.vdf'):
+            account = path.parent.parent.name
+            if not account.isascii() or not account.isdecimal() or account == '0':
+                continue
+            if a.steam_account and account != a.steam_account:
+                continue
+            if path.is_file():
+                paths.add(path)
+    require(len(paths) == 1, 'Cannot uniquely select Steam user config; use --steam-root / --steam-account ACCOUNT_ID or configure manually')
+    return paths.pop()
+
+
+def steam_config_snapshot(path):
+    require(path.resolve() == path and not path.is_symlink(),
+            'Unsafe Steam config path')
+    with path.open('rb') as f:
+        st = os.fstat(f.fileno())
+        require(st.st_uid == os.getuid() and st.st_nlink == 1,
+                'Steam config is not an exclusively owned file')
+        raw = f.read()
+        end = os.fstat(f.fileno())
+
+    def identity(s): return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns,
+                             s.st_ctime_ns, s.st_mode, s.st_uid, s.st_gid, s.st_nlink)
+    require(identity(st) == identity(end) == identity(
+        path.stat()), 'Steam config changed while reading')
+    return raw, identity(st)
+
+
+def steam_vdf_launch_options(raw, options):
+    """Return old value (None=absent) and new bytes; edit only the exact app key.
+
+    Reject unknown syntax, duplicate keys on the selected path and missing app
+    sections instead of rewriting the document or inventing a Steam account.
+    """
+    text = raw.decode('utf-8-sig')
+    bom = b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b''
+    pattern = re.compile(r'\s+|//[^\r\n]*|"(?:\\.|[^"\\])*"|[{}]')
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        match = pattern.match(text, pos)
+        require(match is not None,
+                'Unsupported Steam VDF syntax; configure manually')
+        s = match.group()
+        if not s.isspace() and not s.startswith('//'):
+            tokens.append((s, match.start(), match.end()))
+        pos = match.end()
+    index = 0
+
+    def decode(s):
+        return re.sub(r'\\([\\"])', r'\1', s[1:-1])
+
+    def obj(nested=False):
+        nonlocal index
+        rows = []
+        while index < len(tokens):
+            key = tokens[index]
+            index += 1
+            if key[0] == '}':
+                require(nested, 'Unexpected closing Steam VDF brace')
+                return rows, key[1]
+            require(key[0].startswith('"') and index <
+                    len(tokens), 'Invalid Steam VDF key')
+            val = tokens[index]
+            index += 1
+            if val[0] == '{':
+                rows.append((decode(key[0]), obj(True), key, val))
+            else:
+                require(val[0].startswith('"'), 'Invalid Steam VDF value')
+                rows.append((decode(key[0]), decode(val[0]), key, val))
+        require(not nested, 'Unclosed Steam VDF object')
+        return rows, len(text)
+    rows, _ = obj()
+    for name in ('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', APP):
+        found = [row for row in rows if row[0].casefold() == name.casefold()]
+        require(len(found) == 1 and isinstance(
+            found[0][1], tuple), f'Missing or ambiguous Steam VDF section: {name}')
+        rows, close = found[0][1]
+    found = [row for row in rows if row[0].casefold() == 'launchoptions']
+    require(len(found) <= 1 and (not found or isinstance(
+        found[0][1], str)), 'Ambiguous Steam LaunchOptions')
+    quoted = '"' + options.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    old = found[0][1] if found else None
+    if old == options:
+        return old, raw
+    if found:
+        _, _, _, val = found[0]
+        new = text[:val[1]] + quoted + text[val[2]:]
+    else:
+        # Insert before the closing brace, preserving every existing byte.
+        newline = '\r\n' if '\r\n' in text else '\n'
+        line_start = text.rfind('\n', 0, close) + 1
+        indent = text[line_start:close]
+        if indent.strip():
+            new = text[:close] + newline + '\t"LaunchOptions"\t\t' + \
+                quoted + newline + text[close:]
+        else:
+            new = text[:line_start] + indent + '\t"LaunchOptions"\t\t' + \
+                quoted + newline + text[line_start:]
+    return old, bom + new.encode('utf-8')
+
+
+def discover_installation(args):
+    """Resolve the selected Starfield installation and initialized Proton prefix."""
+    games, libs = discover(args.steam_root)
+    game = (
+        args.game.expanduser().resolve() if args.game else
+        next(iter(games)) if len(games) == 1 else
+        None
+    )
+    require(game is not None and (game/'Starfield.exe').is_file(),
+            f'Cannot uniquely discover Starfield: {list(games)}; specify --game')
+    LOG.debug('Selected Starfield path (%s): %s',
+              '--game override' if args.game else 'Steam app manifest', game)
+    preferred = games.get(game, game.parent.parent.parent)
+    LOG.debug('Preferred Steam library for prefix discovery: %s', preferred)
+
+    # Discover Proton prefix
+    candidates = sorted({(lib/'steamapps/compatdata'/APP/'pfx').resolve() for lib in libs |
+                        {preferred} if (lib/'steamapps/compatdata'/APP/'pfx/system.reg').is_file()})
+    for lib in sorted(libs | {preferred}):
+        marker = lib/'steamapps/compatdata'/APP/'pfx/system.reg'
+        LOG.debug('Proton prefix candidate from Steam library %s: %s (system.reg exists=%s)',
+                  lib, marker.parent, marker.is_file())
+    pfx = (
+        args.prefix.expanduser().resolve() if args.prefix else
+        candidates[0] if len(candidates) == 1 else
+        None
+    )
+    require(pfx is not None and (pfx/'system.reg').is_file(),
+            'Cannot uniquely discover initialized Proton prefix; specify --prefix')
+    LOG.debug('Selected Proton prefix (%s): %s',
+              '--prefix override' if args.prefix else 'Steam library compatdata with system.reg', pfx)
+    return game, pfx
