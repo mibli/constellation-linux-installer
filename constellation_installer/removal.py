@@ -180,6 +180,213 @@ class ManagedRemoval:
         return actions
 
 
+# ---- Local ownership and removal planning ----
+
+def adopt_existing_files(archive, game, entries, staging_roots, config, launcher, mutable_launcher):
+    """Add verified legacy files to the in-memory ownership snapshot only."""
+    # Adoption is optional. Only consult package files if an eligible local
+    # candidate actually needs evidence; missing/bad evidence never blocks
+    # removal of already-owned files or the independently identified RPC mod.
+
+    def untracked(path):
+        return str(path) not in entries and safe_file(path)
+    receipt = config/'install-receipt.json'
+    if not staging_roots or untracked(receipt):
+        try:
+            package_files = payload(archive)
+        except (OSError, ValueError) as exc:
+            LOG.warning(
+                'Archive client evidence unavailable; skipping archive-based client/receipt adoption: %s', exc)
+        else:
+            if not staging_roots:
+                for source, rel, digest in package_files:
+                    dst = game/rel
+                    if untracked(dst) and sha(dst) == digest:
+                        entries[str(dst)] = {
+                            'sha256': digest, 'kind': 'client'}
+            if untracked(receipt):
+                try:
+                    old = json.loads(
+                        receipt.read_text(encoding='utf-8-sig'))
+                    expected = {str(r).replace(
+                        '/', '\\').casefold(): h for _, r, h in package_files}
+                    actual = {str(x['Path']).replace(
+                        '/', '\\').casefold(): x['Sha256'].upper() for x in old.get('Files', [])}
+                    if actual == expected:
+                        entries[str(receipt)] = {'sha256': sha(
+                            receipt), 'kind': 'receipt'}
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    LOG.warning(
+                        'Cannot verify legacy receipt; preserving it: %s', exc)
+    # Only exact matches for auxiliary launcher files, never unknown files.
+    if launcher.parent.is_dir():
+        for dst in sorted(launcher.parent.iterdir()):
+            if dst in mutable_launcher or dst.name.casefold() == 'ncrypt.dll' or not untracked(dst):
+                continue
+            source = archive/'launcher'/dst.name
+            try:
+                if source.is_file() and not source.is_symlink() and sha(dst) == sha(source):
+                    entries[str(dst)] = {'sha256': sha(
+                        dst), 'kind': 'launcher'}
+            except OSError as exc:
+                LOG.warning(
+                    'Cannot verify legacy launcher file; preserving %s: %s', dst, exc)
+    dst = launcher.parent/'ncrypt.dll'
+    if untracked(dst):
+        try:
+            source = compatibility_payload(archive)
+        except (OSError, ValueError) as exc:
+            LOG.warning(
+                'NCrypt bundle unavailable or invalid; preserving untracked DLL: %s', exc)
+        else:
+            if sha(dst) == sha(source):
+                entries[str(dst)] = {'sha256': sha(
+                    dst), 'kind': 'launcher'}
+            else:
+                LOG.warning(
+                    'Untracked NCrypt differs from bundle; preserving: %s', dst)
+
+
+def installed_removal_plan(game, pfx, data, manager, config, launcher, mutable_launcher):
+    """Select only verified installed files and known launcher lifecycle files."""
+    planned = []
+    # Explicit uninstall authorizes the canonical launcher and its known
+    # self-update artifacts, even if untracked or changed since install.
+    # Snapshot current hashes and revalidate before deletion.
+    for dst in sorted(mutable_launcher):
+        if safe_file(dst):
+            planned.append(RemoveFile(dst, sha(dst)))
+            LOG.debug('Selected launcher lifecycle file: %s', dst)
+        elif dst.exists() or dst.is_symlink():
+            LOG.warning(
+                'KEEP unsafe/linked launcher lifecycle file: %s', dst)
+    for raw, entry in data['files'].items():
+        dst = Path(raw)
+        if dst in mutable_launcher:
+            continue
+        kind = entry['kind']
+        allowed = (kind == 'client' and dst.is_relative_to(game/'Data') and not manager
+                   or kind == 'launcher' and dst.parent == launcher.parent
+                   or kind == 'receipt' and dst == config/'install-receipt.json')
+        if not allowed or not safe_file(dst) or sha(dst) != entry['sha256']:
+            LOG.debug(
+                'KEEP (missing, modified, linked or manager-owned): %s', dst)
+            continue
+        planned.append(RemoveFile(dst, entry['sha256']))
+    dll = launcher.parent/'ncrypt.dll'
+    if (dll.exists() or dll.is_symlink()) and not any(dll == action.destination for action in planned):
+        LOG.info('Preserving unverified/modified NCrypt DLL: %s', dll)
+    if not ownership_path(pfx).exists():
+        LOG.debug('No ownership manifest found.')
+    return planned
+
+
+def purge_plan(archive, config, session, planned):
+    """Select allowlisted data and exact template-save matches."""
+    extra = []
+
+    def add_extra(path):
+        require(path.resolve() == path and not path.is_symlink() and path.is_file(
+        ) and path.stat().st_nlink == 1, f'Unsafe purge target: {path}')
+        if not any(action.destination == path for action in planned + extra):
+            extra.append(RemoveFile(path, sha(path), forget_ownership=False))
+    # Allowlist only; unknown application files are retained for review.
+    for name in ('launcher-settings.json', 'cst-launch.txt') + (('characters.json',) if PURGE_CHARACTER_DATA else ()):
+        path = config/name
+        if path.exists():
+            add_extra(path)
+    for folder in (config/'stubs', session):
+        if folder.exists():
+            require(folder.resolve() == folder and not folder.is_symlink(
+            ), f'Unsafe purge directory: {folder}')
+            for path in sorted(folder.rglob('*')):
+                require(not path.is_symlink(),
+                        f'Symlink in purge directory: {path}')
+                if path.is_file():
+                    add_extra(path)
+    if PURGE_TEMPLATE_SAVES:
+        templates = archive.expanduser().resolve()/'saves'
+        if not templates.is_dir():
+            LOG.warning(
+                'Archive save templates unavailable; preserving installed saves.')
+        for source in sorted(templates.glob('*.sfs')):
+            dst = session.parent/'Saves'/source.name
+            try:
+                matches = safe_file(source) and safe_file(
+                    dst) and sha(dst) == sha(source)
+            except OSError as exc:
+                LOG.warning(
+                    'Cannot verify template save; preserving %s: %s', dst, exc)
+                continue
+            if matches:
+                add_extra(dst)
+            elif dst.exists():
+                LOG.debug('KEEP modified or unsafe template save: %s', dst)
+    return extra
+
+
+# ---- Preview and authorization ----
+
+def preview_removal(a, planned, extra, selected, launcher, config, session,
+                    mutable_launcher, managed_plan):
+    LOG.info('\nPlanned changes — no installation files have been modified.')
+    LOG.info('* selected for removal')
+    preview_group('Launcher and self-update artifacts',
+                  [action.destination for action in planned if action.destination in mutable_launcher])
+    preview_group('Other installed Constellation files', [
+                  action.destination for action in planned if action.destination not in mutable_launcher])
+    preview_group('Constellation data', [action.destination for action in extra])
+    retained = []
+    for candidate in (launcher, config/'install-receipt.json', config/'launcher-settings.json', config/'characters.json', config/'cst-launch.txt', config/'stubs', session):
+        if candidate.exists() and candidate not in selected and not any(candidate in x.parents for x in selected):
+            retained.append(candidate)
+            LOG.debug('Preserved: %s', candidate)
+    if a.uninstall and not a.purge and any(x not in (launcher, config/'install-receipt.json') for x in retained):
+        LOG.info(
+            '\nApplication data remains. Use Purge Constellation data to review its removal.')
+    if a.purge:
+        if not PURGE_CHARACTER_DATA and (config/'characters.json').exists():
+            LOG.info('\nCharacter data is preserved by the current policy.')
+        if not a.uninstall:
+            LOG.info(
+                'Installed launcher, client and installation receipt are preserved.')
+    LOG.info('Dependencies, unrelated saves and other Amethyst mods are preserved.')
+    if a.uninstall:
+        LOG.info('\nACTION REQUIRED — Restore or remove Steam launch options manually. Shared prefix dependencies are retained.\n')
+        if managed_plan:
+            name, path, enabled, plugin, active, _ = managed_plan
+            LOG.info('\nAmethyst — profile: %s', a.profile)
+            if plugin:
+                LOG.info('  * Disable %s', plugin)
+            if active:
+                LOG.info('  * Restore current deployment')
+            if enabled:
+                LOG.info('  * Disable "%s"', name)
+            LOG.info('  * Remove "%s"', name)
+            LOG.info('    %s', path)
+            if active:
+                LOG.info('  * Redeploy profile: %s', a.profile)
+            LOG.info(
+                '  Amethyst mods are not included in the optional file backup.')
+
+
+def prepare_removal_backup(a, pfx, selected):
+    backup = backup_selection(a, pfx, selected)
+    if backup:
+        LOG.info('\nOptional backup: %d of %d selected removal files.',
+                 len(backup), len(selected))
+        if set(backup) != set(selected):
+            preview_group('Files excluded from backup by policy',
+                          set(selected)-set(backup))
+        if a.wizard and not a.backup:
+            a.backup = confirm("Back up the selected removal files (excluding any listed exceptions)?", default=False)
+    elif a.backup:
+        LOG.info('No files eligible for backup under current policy.')
+    return backup
+
+
+# ---- Workflow orchestration ----
+
 def uninstall(game, pfx, a):
     """Keep the RPC session alive across the removal preview and confirmation."""
     closed_processes()
@@ -222,198 +429,29 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
     mutable_launcher = {launcher, launcher.with_name(launcher.name+'.new'),
                         launcher.with_name(launcher.name+'.bak-update')}
 
-    # Adoption is optional. Only consult package files if an eligible local
-    # candidate actually needs evidence; missing/bad evidence never blocks
-    # removal of already-owned files or the independently identified RPC mod.
     if a.adopt_existing and a.uninstall:
-        archive = a.archive.expanduser().resolve()
-        entries = data['files']
+        adopt_existing_files(
+            a.archive.expanduser().resolve(), game, data['files'],
+            staging_roots, config, launcher, mutable_launcher
+        )
 
-        def untracked(path):
-            return str(path) not in entries and safe_file(path)
-        receipt = config/'install-receipt.json'
-        if not staging_roots or untracked(receipt):
-            try:
-                package_files = payload(archive)
-            except (OSError, ValueError) as exc:
-                LOG.warning(
-                    'Archive client evidence unavailable; skipping archive-based client/receipt adoption: %s', exc)
-            else:
-                if not staging_roots:
-                    for source, rel, digest in package_files:
-                        dst = game/rel
-                        if untracked(dst) and sha(dst) == digest:
-                            entries[str(dst)] = {
-                                'sha256': digest, 'kind': 'client'}
-                if untracked(receipt):
-                    try:
-                        old = json.loads(
-                            receipt.read_text(encoding='utf-8-sig'))
-                        expected = {str(r).replace(
-                            '/', '\\').casefold(): h for _, r, h in package_files}
-                        actual = {str(x['Path']).replace(
-                            '/', '\\').casefold(): x['Sha256'].upper() for x in old.get('Files', [])}
-                        if actual == expected:
-                            entries[str(receipt)] = {'sha256': sha(
-                                receipt), 'kind': 'receipt'}
-                    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-                        LOG.warning(
-                            'Cannot verify legacy receipt; preserving it: %s', exc)
-        # Only exact matches for auxiliary launcher files, never unknown files.
-        if launcher.parent.is_dir():
-            for dst in sorted(launcher.parent.iterdir()):
-                if dst in mutable_launcher or dst.name.casefold() == 'ncrypt.dll' or not untracked(dst):
-                    continue
-                source = archive/'launcher'/dst.name
-                try:
-                    if source.is_file() and not source.is_symlink() and sha(dst) == sha(source):
-                        entries[str(dst)] = {'sha256': sha(
-                            dst), 'kind': 'launcher'}
-                except OSError as exc:
-                    LOG.warning(
-                        'Cannot verify legacy launcher file; preserving %s: %s', dst, exc)
-        dst = launcher.parent/'ncrypt.dll'
-        if untracked(dst):
-            try:
-                source = compatibility_payload(archive)
-            except (OSError, ValueError) as exc:
-                LOG.warning(
-                    'NCrypt bundle unavailable or invalid; preserving untracked DLL: %s', exc)
-            else:
-                if sha(dst) == sha(source):
-                    entries[str(dst)] = {'sha256': sha(
-                        dst), 'kind': 'launcher'}
-                else:
-                    LOG.warning(
-                        'Untracked NCrypt differs from bundle; preserving: %s', dst)
-    planned = []
-    if a.uninstall:
-        # Explicit uninstall authorizes the canonical launcher and its known
-        # self-update artifacts, even if untracked or changed since install.
-        # Snapshot current hashes and revalidate before deletion.
-        for dst in sorted(mutable_launcher):
-            if safe_file(dst):
-                planned.append(RemoveFile(dst, sha(dst)))
-                LOG.debug('Selected launcher lifecycle file: %s', dst)
-            elif dst.exists() or dst.is_symlink():
-                LOG.warning(
-                    'KEEP unsafe/linked launcher lifecycle file: %s', dst)
-        for raw, entry in data['files'].items():
-            dst = Path(raw)
-            if dst in mutable_launcher:
-                continue
-            kind = entry['kind']
-            allowed = (kind == 'client' and dst.is_relative_to(game/'Data') and not manager
-                       or kind == 'launcher' and dst.parent == launcher.parent
-                       or kind == 'receipt' and dst == config/'install-receipt.json')
-            if not allowed or not safe_file(dst) or sha(dst) != entry['sha256']:
-                LOG.debug(
-                    'KEEP (missing, modified, linked or manager-owned): %s', dst)
-                continue
-            planned.append(RemoveFile(dst, entry['sha256']))
-        dll = launcher.parent/'ncrypt.dll'
-        if (dll.exists() or dll.is_symlink()) and not any(dll == action.destination for action in planned):
-            LOG.info('Preserving unverified/modified NCrypt DLL: %s', dll)
-        if not ownership_path(pfx).exists():
-            LOG.debug('No ownership manifest found.')
-    extra = []
-
-    def add_extra(path):
-        require(path.resolve() == path and not path.is_symlink() and path.is_file(
-        ) and path.stat().st_nlink == 1, f'Unsafe purge target: {path}')
-        if not any(action.destination == path for action in planned + extra):
-            extra.append(RemoveFile(path, sha(path), forget_ownership=False))
-    if a.purge:
-        # Allowlist only; unknown application files are retained for review.
-        for name in ('launcher-settings.json', 'cst-launch.txt') + (('characters.json',) if PURGE_CHARACTER_DATA else ()):
-            path = config/name
-            if path.exists():
-                add_extra(path)
-        for folder in (config/'stubs', session):
-            if folder.exists():
-                require(folder.resolve() == folder and not folder.is_symlink(
-                ), f'Unsafe purge directory: {folder}')
-                for path in sorted(folder.rglob('*')):
-                    require(not path.is_symlink(),
-                            f'Symlink in purge directory: {path}')
-                    if path.is_file():
-                        add_extra(path)
-        if PURGE_TEMPLATE_SAVES:
-            templates = a.archive.expanduser().resolve()/'saves'
-            if not templates.is_dir():
-                LOG.warning(
-                    'Archive save templates unavailable; preserving installed saves.')
-            for source in sorted(templates.glob('*.sfs')):
-                dst = session.parent/'Saves'/source.name
-                try:
-                    matches = safe_file(source) and safe_file(
-                        dst) and sha(dst) == sha(source)
-                except OSError as exc:
-                    LOG.warning(
-                        'Cannot verify template save; preserving %s: %s', dst, exc)
-                    continue
-                if matches:
-                    add_extra(dst)
-                elif dst.exists():
-                    LOG.debug('KEEP modified or unsafe template save: %s', dst)
+    planned = installed_removal_plan(
+        game, pfx, data, manager, config, launcher, mutable_launcher
+    ) if a.uninstall else []
+    extra = purge_plan(a.archive, config, session, planned) if a.purge else []
     actions = planned + extra
     selected = [action.destination for action in actions]
-    LOG.info('\nPlanned changes — no installation files have been modified.')
-    LOG.info('* selected for removal')
-    preview_group('Launcher and self-update artifacts',
-                  [action.destination for action in planned if action.destination in mutable_launcher])
-    preview_group('Other installed Constellation files', [
-                  action.destination for action in planned if action.destination not in mutable_launcher])
-    preview_group('Constellation data', [action.destination for action in extra])
-    retained = []
-    for candidate in (launcher, config/'install-receipt.json', config/'launcher-settings.json', config/'characters.json', config/'cst-launch.txt', config/'stubs', session):
-        if candidate.exists() and candidate not in selected and not any(candidate in x.parents for x in selected):
-            retained.append(candidate)
-            LOG.debug('Preserved: %s', candidate)
-    if a.uninstall and not a.purge and any(x not in (launcher, config/'install-receipt.json') for x in retained):
-        LOG.info(
-            '\nApplication data remains. Use Purge Constellation data to review its removal.')
-    if a.purge:
-        if not PURGE_CHARACTER_DATA and (config/'characters.json').exists():
-            LOG.info('\nCharacter data is preserved by the current policy.')
-        if not a.uninstall:
-            LOG.info(
-                'Installed launcher, client and installation receipt are preserved.')
-    LOG.info('Dependencies, unrelated saves and other Amethyst mods are preserved.')
-    if a.uninstall:
-        LOG.info('\nACTION REQUIRED — Restore or remove Steam launch options manually. Shared prefix dependencies are retained.\n')
-        if managed_plan:
-            name, path, enabled, plugin, active, _ = managed_plan
-            LOG.info('\nAmethyst — profile: %s', a.profile)
-            if plugin:
-                LOG.info('  * Disable %s', plugin)
-            if active:
-                LOG.info('  * Restore current deployment')
-            if enabled:
-                LOG.info('  * Disable "%s"', name)
-            LOG.info('  * Remove "%s"', name)
-            LOG.info('    %s', path)
-            if active:
-                LOG.info('  * Redeploy profile: %s', a.profile)
-            LOG.info(
-                '  Amethyst mods are not included in the optional file backup.')
+    preview_removal(
+        a, planned, extra, selected, launcher, config, session,
+        mutable_launcher, managed_plan
+    )
     if not selected and not managed_plan:
         LOG.info('Nothing eligible for removal.')
         return 0
     if a.dry_run:
         LOG.info('Preview only; no files or mods removed or backed up.')
         return 0
-    backup = backup_selection(a, pfx, selected)
-    if backup:
-        LOG.info('\nOptional backup: %d of %d selected removal files.',
-                 len(backup), len(selected))
-        if set(backup) != set(selected):
-            preview_group('Files excluded from backup by policy',
-                          set(selected)-set(backup))
-        if a.wizard and not a.backup:
-            a.backup = confirm("Back up the selected removal files (excluding any listed exceptions)?", default=False)
-    elif a.backup:
-        LOG.info('No files eligible for backup under current policy.')
+    backup = prepare_removal_backup(a, pfx, selected)
     action = (
         'uninstallation and data purge' if a.uninstall and a.purge else
         'uninstallation' if a.uninstall else
