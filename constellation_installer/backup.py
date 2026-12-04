@@ -34,8 +34,8 @@ def backup_files(game, pfx, paths, backup_dir=None):
     try:
         with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
             for path in paths:
-                require(path.resolve() == path and path.is_file(
-                ) and not path.is_symlink(), f'Unsafe backup source: {path}')
+                require(path.is_file() and not path.is_symlink(),
+                        f'Unsafe backup source: {path}')
                 if path.is_relative_to(pfx):
                     rel = Path('prefix')/path.relative_to(pfx)
                 elif path.is_relative_to(game):
