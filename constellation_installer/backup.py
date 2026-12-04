@@ -8,30 +8,22 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .payload import sha
-from .safety import require
+from .utils import require, sha
 
 LOG = logging.getLogger("constellation")
 
 
-# Preserve character data and template saves unless explicitly selected by policy.
-BACKUP_TEMPLATE_SAVES = False
-BACKUP_CHARACTER_DATA = False
-
-
-def backup_selection(a, pfx, paths):
+def backup_selection(paths, include_template_saves=False, include_character_data=False):
     # Only files in the action's removal/replacement plan; no hidden additions.
     return sorted({p for p in paths if p.is_file()
-                   and (p.suffix.casefold() != '.sfs' or BACKUP_TEMPLATE_SAVES)
-                   and (p.name != 'characters.json' or BACKUP_CHARACTER_DATA)})
+                   and (p.suffix.casefold() != '.sfs' or include_template_saves)
+                   and (p.name != 'characters.json' or include_character_data)})
 
 
-def backup_files(a, game, pfx, paths):
+def backup_files(game, pfx, paths, backup_dir=None):
     # Opt-in, private ZIP. No manager databases, unrelated saves or credentials
     # from other apps. May include Constellation login credentials.
-    root = (a.backup_dir or Path(os.environ.get('XDG_STATE_HOME', str(Path.home(
-    )/'.local/state')))/'constellation-installer/backups').expanduser().resolve()
-    paths = backup_selection(a, pfx, paths)
+    root = (backup_dir or Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'constellation-installer/backups').expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     manifest = []
     # Keep incomplete archives private and unpublished; verify their contents
@@ -97,32 +89,28 @@ def backup_files(a, game, pfx, paths):
     return dest
 
 
-def backup_steam_options(path, old, options, appid='1716740'):
+def backup_configuration(data, filename, prefix):
     root = Path(os.environ.get('XDG_STATE_HOME', str(Path.home()/'.local/state'))
                 ).expanduser().resolve()/'constellation-installer/backups'
     root.mkdir(parents=True, exist_ok=True)
-    data = {'schema': 1, 'appid': appid, 'steam_account_id': path.parent.parent.name,
-            'config': str(path), 'original': {'present': old is not None, 'value': old},
-            'replacement': options}
-    with tempfile.NamedTemporaryFile(prefix='.steam-launch-options-', suffix='.tmp', dir=root, delete=False) as f:
+    with tempfile.NamedTemporaryFile(prefix=f'.{prefix}-', suffix='.tmp', dir=root, delete=False) as f:
         temp = Path(f.name)
     dest = root/(temp.name[1:-4]+'.zip')
     try:
         with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED) as z:
-            info = zipfile.ZipInfo('steam-launch-options.json')
+            info = zipfile.ZipInfo(filename)
             info.create_system = 3
             info.external_attr = 0o100600 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(info, (json.dumps(data, indent=2)+'\n').encode())
         with zipfile.ZipFile(temp) as z:
             require(z.testzip() is None and json.loads(z.read(
-                'steam-launch-options.json')) == data, 'Steam options backup verification failed')
+                filename)) == data, 'Configuration backup verification failed')
         with temp.open('rb') as f:
             os.fsync(f.fileno())
         require(not dest.exists() and not dest.is_symlink(),
-                'Steam backup destination already exists')
+                'Configuration backup destination already exists')
         os.replace(temp, dest)
     finally:
         temp.unlink(missing_ok=True)
-    LOG.info('\nPrevious Steam launch options backed up to:\n  %s\n  Keep this private; launch arguments may contain sensitive values.\n', dest)
     return dest
