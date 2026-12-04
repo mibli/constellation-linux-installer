@@ -1,0 +1,66 @@
+"""Action contract and sequential execution for installer workflows.
+
+Planning and whole-plan authorization belong to the caller. Actions must
+not mutate installation state during prerequisite checks.
+"""
+
+from abc import ABC, abstractmethod
+import logging
+
+from ..exceptions import InstallerError
+
+LOG = logging.getLogger('constellation')
+
+
+class PrerequisiteNotMet(InstallerError):
+    """The action cannot safely proceed."""
+
+
+class ConfirmationRequired(InstallerError):
+    """An action needs authorization before making any changes."""
+
+
+class Action(ABC):
+    """An inspectable operation with a separate, non-mutating check phase."""
+
+    @property
+    @abstractmethod
+    def description(self):
+        """Describe the intended operation without executing it."""
+
+    def check(self, context, *, confirmed=False):
+        """Validate current prerequisites, raising before any mutation.
+
+        Confirmation only authorizes the operation; safety checks must
+        still be performed when confirmed is True.
+        """
+
+    @abstractmethod
+    def execute(self, context):
+        """Perform the operation and verify its relevant postconditions."""
+
+
+def plan_execute(plan, context, confirm_action=None):
+    """Execute an already previewed and authorized plan in order.
+
+    confirm_action receives the action and its ConfirmationRequired
+    exception. Return False if authorization is declined. Other exceptions
+    propagate; never automatically retry an execution that may have mutated
+    state. Previously completed actions are not rolled back.
+    """
+    for action in plan:
+        try:
+            action.check(context)
+        except ConfirmationRequired as exc:
+            if confirm_action is None or not confirm_action(action, exc):
+                LOG.info(
+                    "Action declined: %s\n"
+                    "Remaining actions will not be executed.",
+                    action.description)
+                return False
+            action.check(context, confirmed=True)
+
+        LOG.info('%s', action.description)
+        action.execute(context)
+
+    return True
