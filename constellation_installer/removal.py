@@ -19,7 +19,7 @@ from .compatibility import compatibility_payload
 from .actions import (
     ActionPlan, BackupFiles, DeployProfile, ExecutionContext, RemoveFile, RemoveMod,
     RestoreDeployment, SetModEnabled, SetPluginEnabled, VerifyClientRemoved,
-    VerifyRemovalPlan, ownership, ownership_path, plan_execute, safe_file
+    ownership, ownership_path, plan_execute, safe_file
 )
 from .payload import CLIENT, payload
 from .safety import closed_processes
@@ -182,14 +182,14 @@ class ManagedRemoval:
     def prepare_actions(self, plan):
         """Translate the approved removal snapshot into ordered actions."""
         profile = self.args.profile
-        actions = [VerifyRemovalPlan(self, plan)]
+        actions = []
         if plan.plugin_to_disable:
             actions.append(SetPluginEnabled(APP, profile, plan.plugin_to_disable, False))
         if plan.deployment_active:
             actions.append(RestoreDeployment(APP, profile))
         if plan.enabled:
             actions.append(SetModEnabled(APP, profile, plan.name, False))
-        actions.append(RemoveMod(APP, profile, plan.name))
+        actions.append(RemoveMod(APP, profile, plan.name, plan.path))
         if plan.deployment_active:
             actions.append(DeployProfile(APP, profile))
         actions.append(VerifyClientRemoved())
@@ -473,9 +473,6 @@ def uninstall_files(game, pfx, a, removal, managed_plan):
         LOG.info('Cancelled. No files or mods removed or backed up.')
         return 1
     closed_processes()
-    fresh_roots, fresh_mods = manager_inventory(game, a.amethyst_config)
-    require((fresh_roots, fresh_mods) == (staging_roots, manager_mods),
-            "Amethyst ownership changed; rerun preview")
     context = ExecutionContext(
         game, pfx, data,
         rpc=removal.rpc if removal else None,
