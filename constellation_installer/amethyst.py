@@ -123,6 +123,14 @@ class Amethyst(RPC):
             'game': game, 'allow_cached': False
         })['game']
 
+    @staticmethod
+    def current_profile(game, profiles):
+        profile = game.get('last_active_profile')
+        matches = [row for row in profiles if row['name'] == profile]
+        require(len(matches) == 1 and not matches[0].get('is_group'),
+                'Cannot determine current Amethyst profile; select a regular profile in Amethyst')
+        return profile
+
     def list_profiles(self, game):
         return self.call('profiles.list', {
             'game': game, 'allow_cached': False
