@@ -74,10 +74,12 @@ def finish_log():
 
 def preview_plan(plan):
     LOG.info('\nPlanned actions (in execution order):')
-    for line in plan.preview():
+    lines = tuple(plan.preview())
+    for line in lines:
         LOG.info('%s', line)
-    if not plan:
-        LOG.info('  No actions required.')
+    if not lines:
+        LOG.info('  No changes planned.')
+    LOG.info('')
 
 
 def requirement_summary(report):
