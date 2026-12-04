@@ -8,10 +8,10 @@ import zipfile
 
 from . import backup as backup_module
 from . import compatibility, steam
-from .actions import plan_execute
-from .config_actions import BackupFiles, SetSteamLaunchOptions
+from .actions import (
+    BackupFiles, LocalContext, SetSteamLaunchOptions, WriteFile, ownership, plan_execute
+)
 from .exceptions import SteamConfigurationRequired
-from .local_actions import LocalContext, WriteFile, ownership
 from .payload import CLIENT
 from .utils import confirm, require, sha
 
